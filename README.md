@@ -151,6 +151,27 @@ assert std.bytes.eq(out[0u64..len], hdr)
   `filename*=UTF-8''...` are rejected (falling back to plain `filename` if present) rather
   than inserting `U+FFFD` replacement characters.
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `content_disposition` 0.4.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`12575516842246635425`), ABBA interleaving, and `5×` liveness gates. Full harness and all 290 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 290-content-disposition Benchmark Workload (HTTP `Content-Disposition` Parsing, RFC 5987/8187/2231 Decoding & Path-Traversal Sanitization)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.404 ms/call | 1.296 ms/call | **Blood 3.21× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1868 KiB | 2460 KiB | -24% |
+| **Native ELF binary** (stripped release) | 166.8 KiB | 552.2 KiB | -70% |
+| **Release build time** (cold) | 1.6s | 5.1s | 3.2× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.511 ms/call | 2.362 ms/call | **Blood 4.62× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 32.0 KiB / **12.2 KiB** | 262.0 KiB / 165.2 KiB | -93% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 23.1 KiB / **10.0 KiB** | 237.6 KiB / 161.6 KiB | -94% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=74 executed=74 passed=74 failed=0 skipped=0 refused=0` (0.84s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 3.21× faster natively** (`0.404 ms` vs `1.296 ms`) and **Blood is 4.62× faster in WASM32** (-94% `Oz` gz), with `0 unsafe`, `caps: []`, -70% native ELF, and -24% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## Credits & License
 
 - Licensed under the **MIT License** (see [`LICENSE`](LICENSE)).
