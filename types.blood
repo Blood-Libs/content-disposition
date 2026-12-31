@@ -1,0 +1,302 @@
+/// Core types, zero-allocation spans/views, typed errors, and owned
+/// `Content-Disposition` representations.
+namespace content_disposition
+
+// ---------------------------------------------------------------------------
+// Error Types (Zero-Allocation `@derive(Copy)`)
+// ---------------------------------------------------------------------------
+
+/// Error returned when formatting into a caller-supplied output slice fails.
+@derive(Copy, Eq, Show)
+pub enum FormatError {
+    /// The caller-supplied output slice does not have enough bytes.
+    BufferTooSmall { needed: u64, available: u64 },
+    /// The supplied disposition type is empty or contains invalid token bytes.
+    InvalidDispositionType,
+}
+
+/// Human-readable error message for [[FormatError]].
+pub fn FormatError.message(err: FormatError) -> str {
+    match err {
+        .BufferTooSmall { needed, available } => "output buffer too small: needed $needed, available $available",
+        .InvalidDispositionType => "invalid Content-Disposition type token",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Disposition Kind & Views
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation classification of the disposition type token.
+@derive(Copy, Eq, Hash, Show)
+pub enum DispositionKind {
+    /// `inline` — content can be displayed inside the document.
+    Inline,
+    /// `attachment` — content should be downloaded / saved separately.
+    Attachment,
+    /// `form-data` — multipart form submission part.
+    FormData,
+    /// Any other extension disposition token (including empty input).
+    Extension,
+}
+
+/// Stable numeric code for [[DispositionKind]] (`1=Inline`, `2=Attachment`, `3=FormData`, `4=Extension`).
+@inline(always)
+pub fn DispositionKind.code(k: DispositionKind) -> u64 {
+    match k {
+        .Inline => 1u64,
+        .Attachment => 2u64,
+        .FormData => 3u64,
+        .Extension => 4u64,
+    }
+}
+
+/// Canonical lowercase string name for known disposition kinds.
+pub fn DispositionKind.as_str(k: DispositionKind) -> str {
+    match k {
+        .Inline => "inline",
+        .Attachment => "attachment",
+        .FormData => "form-data",
+        .Extension => "extension",
+    }
+}
+
+/// Zero-allocation byte-span view of a single `key=value` parameter inside a
+/// `Content-Disposition` header slice.
+@derive(Copy, Eq, Hash, Show)
+pub struct ParamSpan {
+    /// Inclusive start byte offset of the parameter name.
+    pub name_start: u64,
+    /// Exclusive end byte offset of the parameter name.
+    pub name_end: u64,
+    /// Inclusive start byte offset of the parameter value (excluding outer `"` if `quoted`).
+    pub value_start: u64,
+    /// Exclusive end byte offset of the parameter value (excluding outer `"` if `quoted`).
+    pub value_end: u64,
+    /// `true` if the value was parsed as a properly terminated HTTP `quoted-string`.
+    pub quoted: bool,
+    /// `true` if the parameter name ends with `'*'` (RFC 5987 / RFC 8187 / RFC 2231).
+    pub extended: bool,
+    /// `true` if a quoted value contained at least one backslash escape (`\`).
+    pub has_escapes: bool,
+}
+
+/// Construct an empty sentinel [[ParamSpan]].
+@inline(always)
+pub fn ParamSpan.empty() -> ParamSpan {
+    ParamSpan {
+        name_start: 0u64,
+        name_end: 0u64,
+        value_start: 0u64,
+        value_end: 0u64,
+        quoted: false,
+        extended: false,
+        has_escapes: false,
+    }
+}
+
+/// Byte length of the raw parameter name.
+@inline(always)
+pub fn ParamSpan.name_len(p: ParamSpan) -> u64 {
+    if p.name_end >= p.name_start { p.name_end - p.name_start } else { 0u64 }
+}
+
+/// Byte length of the raw parameter value (excluding enclosing quotes).
+@inline(always)
+pub fn ParamSpan.value_len(p: ParamSpan) -> u64 {
+    if p.value_end >= p.value_start { p.value_end - p.value_start } else { 0u64 }
+}
+
+/// Subslice `input[p.name_start..p.name_end]` without copying.
+@inline(always)
+pub fn ParamSpan.name_slice(p: ParamSpan, input: [u8]) -> [u8] from { input } {
+    input[p.name_start..p.name_end]
+}
+
+/// Subslice `input[p.value_start..p.value_end]` without copying.
+@inline(always)
+pub fn ParamSpan.value_slice(p: ParamSpan, input: [u8]) -> [u8] from { input } {
+    input[p.value_start..p.value_end]
+}
+
+/// Returns `true` if the parameter name matches `lit` ASCII case-insensitively.
+@inline(always)
+pub fn ParamSpan.name_eq_ignore_ascii_case(p: ParamSpan, input: [u8], lit: str) -> bool {
+    p.name_end <= input.len()
+        && p.name_start <= p.name_end
+        && (p.name_end - p.name_start) == lit.len()
+        && std.bytes.eq_ignore_ascii_case(input, p.name_start, p.name_end, lit)
+}
+
+/// Returns `true` if the parameter name is `filename` (ASCII case-insensitive).
+@inline(always)
+pub fn ParamSpan.is_filename(p: ParamSpan, input: [u8]) -> bool {
+    p.name_end - p.name_start == 8u64
+        && !p.extended
+        && p.name_end <= input.len()
+        && std.bytes.eq_ignore_ascii_case(input, p.name_start, p.name_end, "filename")
+}
+
+/// Returns `true` if the parameter name is `filename*` (ASCII case-insensitive).
+@inline(always)
+pub fn ParamSpan.is_filename_ext(p: ParamSpan, input: [u8]) -> bool {
+    p.extended
+        && p.name_end - p.name_start == 9u64
+        && p.name_end <= input.len()
+        && std.bytes.eq_ignore_ascii_case(input, p.name_start, p.name_end, "filename*")
+}
+
+/// Returns `true` if the parameter name is `name` (ASCII case-insensitive).
+@inline(always)
+pub fn ParamSpan.is_name(p: ParamSpan, input: [u8]) -> bool {
+    p.name_end - p.name_start == 4u64
+        && !p.extended
+        && p.name_end <= input.len()
+        && std.bytes.eq_ignore_ascii_case(input, p.name_start, p.name_end, "name")
+}
+
+/// Returns `true` if an unquoted value consists solely of RFC 9110 `tchar` bytes.
+@inline(always)
+pub fn ParamSpan.is_valid_token_value(p: ParamSpan, input: [u8]) -> bool {
+    !p.quoted && is_valid_token_range(input, p.value_start, p.value_end)
+}
+
+/// Zero-allocation cursor iterating over `;`-delimited parameters in a raw header slice.
+@derive(Copy, Eq, Show)
+pub struct ParamIter {
+    /// Current scan byte offset into the header slice.
+    pub pos: u64,
+    /// Exclusive end byte offset of the header slice.
+    pub end: u64,
+}
+
+/// Zero-allocation view over a parsed `Content-Disposition` header byte slice.
+@derive(Copy, Eq, Show)
+pub struct ContentDispositionView {
+    /// Classified disposition kind (`Inline`, `Attachment`, `FormData`, or `Extension`).
+    pub kind: DispositionKind,
+    /// Inclusive start offset of the trimmed disposition token.
+    pub disp_start: u64,
+    /// Exclusive end offset of the trimmed disposition token.
+    pub disp_end: u64,
+    /// Start offset of the parameter section (immediately after the first `;`, or `input_end`).
+    pub params_start: u64,
+    /// Exclusive end offset of the parsed header range.
+    pub input_end: u64,
+}
+
+/// Return the [[DispositionKind]] of this view.
+@inline(always)
+pub fn ContentDispositionView.disposition_kind(v: ContentDispositionView) -> DispositionKind {
+    v.kind
+}
+
+/// Returns `true` if the disposition is `inline`.
+@inline(always)
+pub fn ContentDispositionView.is_inline(v: ContentDispositionView) -> bool {
+    v.kind == .Inline
+}
+
+/// Returns `true` if the disposition is `attachment`.
+@inline(always)
+pub fn ContentDispositionView.is_attachment(v: ContentDispositionView) -> bool {
+    v.kind == .Attachment
+}
+
+/// Returns `true` if the disposition is `form-data`.
+@inline(always)
+pub fn ContentDispositionView.is_form_data(v: ContentDispositionView) -> bool {
+    v.kind == .FormData
+}
+
+/// Returns `true` if the disposition is an extension token.
+@inline(always)
+pub fn ContentDispositionView.is_extension(v: ContentDispositionView) -> bool {
+    v.kind == .Extension
+}
+
+/// Return the raw (trimmed, original case) disposition token slice.
+@inline(always)
+pub fn ContentDispositionView.disposition_slice(v: ContentDispositionView, input: [u8]) -> [u8] from { input } {
+    input[v.disp_start..v.disp_end]
+}
+
+/// Write the ASCII-lowercased disposition token into `out` with zero allocations.
+pub fn ContentDispositionView.write_disposition_lower_into(
+    v: ContentDispositionView,
+    input: [u8],
+    mut out: [u8],
+) -> u64 fails { FormatError } {
+    let n: u64 = v.disp_end - v.disp_start
+    if n > out.len() {
+        fail .BufferTooSmall { needed: n, available: out.len() }
+    }
+    copy_lower_bytes(input, v.disp_start, mut out, 0u64, n)
+    n
+}
+
+/// Create a zero-allocation [[ParamIter]] over the parameters of this header.
+@inline(always)
+pub fn ContentDispositionView.params(v: ContentDispositionView) -> ParamIter {
+    ParamIter { pos: v.params_start, end: v.input_end }
+}
+
+// ---------------------------------------------------------------------------
+// Owned Ergonomic Types (Parity with `content_disposition 0.4.0`)
+// ---------------------------------------------------------------------------
+
+/// Owned disposition type matching `content_disposition 0.4.0`.
+@derive(Eq, Show)
+pub enum DispositionType {
+    /// Default disposition (`inline`).
+    Inline,
+    /// Downloadable attachment (`attachment`).
+    Attachment,
+    /// Multipart form submission (`form-data`).
+    FormData,
+    /// Lowercased extension disposition token.
+    Extension(str),
+}
+
+/// Default [[DispositionType]] (`.Inline`, matching `content_disposition 0.4.0`).
+pub fn DispositionType.default() -> DispositionType {
+    .Inline
+}
+
+/// Return the zero-allocation [[DispositionKind]] for this owned disposition type.
+pub fn DispositionType.kind(d: DispositionType) -> DispositionKind {
+    match d {
+        .Inline => .Inline,
+        .Attachment => .Attachment,
+        .FormData => .FormData,
+        .Extension(_) => .Extension,
+    }
+}
+
+/// Return the canonical lowercase disposition string.
+pub fn DispositionType.as_str(d: DispositionType) -> str {
+    match d {
+        .Inline => "inline",
+        .Attachment => "attachment",
+        .FormData => "form-data",
+        .Extension(s) => s.clone(),
+    }
+}
+
+/// Split filename stem and extension (parity with `content_disposition 0.4.0::filename()`).
+@derive(Eq, Show)
+pub struct FilenameSplit {
+    /// Everything before the last `.` (empty when there is no `.`).
+    pub stem: str,
+    /// Segment after the last `.` (or entire filename when there is no `.`).
+    pub extension: Option<str>,
+}
+
+/// Owned parsed `Content-Disposition` header with lowercased, decoded parameters.
+@derive(Show)
+pub struct ParsedContentDisposition {
+    /// Classified disposition type.
+    pub disposition: DispositionType,
+    /// Lowercased parameter names mapped to decoded/unescaped values.
+    pub params: std.OrderedMap<str, str>,
+}

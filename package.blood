@@ -1,0 +1,12 @@
+/// Pure Blood zero-allocation HTTP `Content-Disposition` header parser,
+/// RFC 6266 / RFC 5987 / RFC 8187 / RFC 2231 decoder, path-traversal filename
+/// sanitizer, and RFC 6266 / RFC 8187 formatter with semantic parity against
+/// `content_disposition 0.4.0`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "content_disposition"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

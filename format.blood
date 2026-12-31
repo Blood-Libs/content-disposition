@@ -1,0 +1,270 @@
+/// RFC 6266 / RFC 8187 `Content-Disposition` header formatter (zero-allocation
+/// `*_into` hot paths plus ergonomic owned `str` wrappers).
+namespace content_disposition
+
+const PREFIX_FILENAME: [u8; 12] = [
+    0x3Bu8, 0x20u8, 0x66u8, 0x69u8, 0x6Cu8, 0x65u8, 0x6Eu8, 0x61u8, 0x6Du8, 0x65u8, 0x3Du8, 0x22u8,
+] // "; filename=\""
+
+const MID_FILENAME_STAR: [u8; 20] = [
+    0x22u8, 0x3Bu8, 0x20u8, 0x66u8, 0x69u8, 0x6Cu8, 0x65u8, 0x6Eu8, 0x61u8, 0x6Du8, 0x65u8, 0x2Au8,
+    0x3Du8, 0x55u8, 0x54u8, 0x46u8, 0x2Du8, 0x38u8, 0x27u8, 0x27u8,
+] // "\"; filename*=UTF-8''"
+
+const DISP_ATTACHMENT: [u8; 10] = [
+    0x61u8, 0x74u8, 0x74u8, 0x61u8, 0x63u8, 0x68u8, 0x6Du8, 0x65u8, 0x6Eu8, 0x74u8,
+] // "attachment"
+
+const DISP_INLINE: [u8; 6] = [
+    0x69u8, 0x6Eu8, 0x6Cu8, 0x69u8, 0x6Eu8, 0x65u8,
+] // "inline"
+
+const DISP_FORM_DATA_NAME: [u8; 17] = [
+    0x66u8, 0x6Fu8, 0x72u8, 0x6Du8, 0x2Du8, 0x64u8, 0x61u8, 0x74u8, 0x61u8, 0x3Bu8, 0x20u8, 0x6Eu8,
+    0x61u8, 0x6Du8, 0x65u8, 0x3Du8, 0x22u8,
+] // "form-data; name=\""
+
+/// Compute exact byte length of the ASCII quoted fallback + RFC 8187 `filename*` tail.
+priv fn measure_formatted_len(disp_len: u64, filename: [u8]) -> u64 {
+    let n: u64 = filename.len()
+    let ascii_len: u64 = 0u64
+    let ext_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = filename[i]
+        // ASCII fallback length
+        if b == 0x22u8 || b == 0x5Cu8 {
+            ascii_len += 2u64
+        } else if b >= 0x20u8 && b <= 0x7Eu8 {
+            ascii_len += 1u64
+        } else if b < 0x20u8 || b == 0x7Fu8 {
+            ascii_len += 1u64
+        } else if (b & 0xC0u8) != 0x80u8 {
+            // One '_' per non-ASCII UTF-8 scalar (lead byte)
+            ascii_len += 1u64
+        }
+        // RFC 8187 attr-char / %XX length
+        if ATTR_CHAR_LUT[b.to_u64()] != 0u8 {
+            ext_len += 1u64
+        } else {
+            ext_len += 3u64
+        }
+        i += 1u64
+    }
+    // disp + "; filename=\"" (12) + ascii_len + "\"; filename*=UTF-8''" (20) + ext_len
+    disp_len + 12u64 + ascii_len + 20u64 + ext_len
+}
+
+/// Format `<disp>; filename="<ascii-fallback>"; filename*=UTF-8''<rfc8187>` into `out`
+/// with zero heap allocations (`@budget(max_heap_allocs: 0)`).
+pub fn format_disposition_into(
+    disp: [u8],
+    filename: [u8],
+    mut out: [u8],
+) -> u64 fails { FormatError } {
+    if !is_valid_token_range(disp, 0u64, disp.len()) {
+        fail .InvalidDispositionType
+    }
+    let needed: u64 = measure_formatted_len(disp.len(), filename)
+    if needed > out.len() {
+        fail .BufferTooSmall { needed, available: out.len() }
+    }
+
+    let w: u64 = 0u64
+    copy_bytes(disp, 0u64, mut out, w, disp.len())
+    w += disp.len()
+
+    copy_bytes(PREFIX_FILENAME, 0u64, mut out, w, 12u64)
+    w += 12u64
+
+    // ASCII quoted-string fallback (`"` and `\` escaped, controls & non-ASCII replaced with `_`)
+    let n: u64 = filename.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = filename[i]
+        if b == 0x22u8 || b == 0x5Cu8 {
+            out[w] = 0x5Cu8
+            out[w + 1u64] = b
+            w += 2u64
+        } else if b >= 0x20u8 && b <= 0x7Eu8 {
+            out[w] = b
+            w += 1u64
+        } else if b < 0x20u8 || b == 0x7Fu8 {
+            out[w] = 0x5Fu8 // '_'
+            w += 1u64
+        } else if (b & 0xC0u8) != 0x80u8 {
+            out[w] = 0x5Fu8 // '_'
+            w += 1u64
+        }
+        i += 1u64
+    }
+
+    copy_bytes(MID_FILENAME_STAR, 0u64, mut out, w, 20u64)
+    w += 20u64
+
+    // RFC 8187 percent-encoded UTF-8 value
+    let j: u64 = 0u64
+    while j < n {
+        let b: u8 = filename[j]
+        if ATTR_CHAR_LUT[b.to_u64()] != 0u8 {
+            out[w] = b
+            w += 1u64
+        } else {
+            out[w] = 0x25u8 // '%'
+            out[w + 1u64] = HEX_UPPER[(b >> 4u8).to_u64()]
+            out[w + 2u64] = HEX_UPPER[(b & 0x0Fu8).to_u64()]
+            w += 3u64
+        }
+        j += 1u64
+    }
+
+    w
+}
+
+/// Format `attachment; filename="..."; filename*=UTF-8''...` into `out` with
+/// zero heap allocations (`@budget(max_heap_allocs: 0)`).
+@inline(always)
+pub fn format_attachment_into(filename: [u8], mut out: [u8]) -> u64 fails { FormatError } {
+    format_disposition_into(DISP_ATTACHMENT, filename, mut out)?
+}
+
+/// Format `inline; filename="..."; filename*=UTF-8''...` into `out` with
+/// zero heap allocations (`@budget(max_heap_allocs: 0)`).
+@inline(always)
+pub fn format_inline_into(filename: [u8], mut out: [u8]) -> u64 fails { FormatError } {
+    format_disposition_into(DISP_INLINE, filename, mut out)?
+}
+
+/// Format a `form-data; name="<name>"` header (with optional RFC 6266/8187
+/// `filename` + `filename*`) into `out` with zero heap allocations.
+pub fn format_form_data_into(
+    name: [u8],
+    filename: Option<[u8]>,
+    mut out: [u8],
+) -> u64 fails { FormatError } {
+    let n_name: u64 = name.len()
+    let name_esc_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n_name {
+        let b: u8 = name[i]
+        if b == 0x22u8 || b == 0x5Cu8 {
+            name_esc_len += 2u64
+        } else if b >= 0x20u8 && b != 0x7Fu8 {
+            name_esc_len += 1u64
+        } else {
+            name_esc_len += 1u64
+        }
+        i += 1u64
+    }
+
+    let base_len: u64 = 17u64 + name_esc_len + 1u64 // "form-data; name=\"" + name + "\""
+    let needed: u64 = match filename {
+        .Some(fn_bytes) => measure_formatted_len(base_len, fn_bytes),
+        .None => base_len,
+    }
+    if needed > out.len() {
+        fail .BufferTooSmall { needed, available: out.len() }
+    }
+
+    let w: u64 = 0u64
+    copy_bytes(DISP_FORM_DATA_NAME, 0u64, mut out, w, 17u64)
+    w += 17u64
+
+    let k: u64 = 0u64
+    while k < n_name {
+        let b: u8 = name[k]
+        if b == 0x22u8 || b == 0x5Cu8 {
+            out[w] = 0x5Cu8
+            out[w + 1u64] = b
+            w += 2u64
+        } else if b >= 0x20u8 && b != 0x7Fu8 {
+            out[w] = b
+            w += 1u64
+        } else {
+            out[w] = 0x5Fu8
+            w += 1u64
+        }
+        k += 1u64
+    }
+    out[w] = 0x22u8 // '"'
+    w += 1u64
+
+    if filename is .Some(fn_bytes) {
+        copy_bytes(PREFIX_FILENAME, 0u64, mut out, w, 12u64)
+        w += 12u64
+        let n: u64 = fn_bytes.len()
+        let f1: u64 = 0u64
+        while f1 < n {
+            let b: u8 = fn_bytes[f1]
+            if b == 0x22u8 || b == 0x5Cu8 {
+                out[w] = 0x5Cu8
+                out[w + 1u64] = b
+                w += 2u64
+            } else if b >= 0x20u8 && b <= 0x7Eu8 {
+                out[w] = b
+                w += 1u64
+            } else if b < 0x20u8 || b == 0x7Fu8 {
+                out[w] = 0x5Fu8
+                w += 1u64
+            } else if (b & 0xC0u8) != 0x80u8 {
+                out[w] = 0x5Fu8
+                w += 1u64
+            }
+            f1 += 1u64
+        }
+        copy_bytes(MID_FILENAME_STAR, 0u64, mut out, w, 20u64)
+        w += 20u64
+        let f2: u64 = 0u64
+        while f2 < n {
+            let b: u8 = fn_bytes[f2]
+            if ATTR_CHAR_LUT[b.to_u64()] != 0u8 {
+                out[w] = b
+                w += 1u64
+            } else {
+                out[w] = 0x25u8
+                out[w + 1u64] = HEX_UPPER[(b >> 4u8).to_u64()]
+                out[w + 2u64] = HEX_UPPER[(b & 0x0Fu8).to_u64()]
+                w += 3u64
+            }
+            f2 += 1u64
+        }
+    }
+
+    w
+}
+
+/// Owned RFC 6266 / RFC 8187 formatter for `attachment; filename="..."; filename*=UTF-8''...`.
+pub fn format_attachment(filename: str) -> str {
+    let needed: u64 = measure_formatted_len(10u64, filename)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(needed)
+    let written: u64 = format_attachment_into(filename, mut buf.slice_mut(0u64, needed)) catch {
+        FormatError.BufferTooSmall { .. } => 0u64,
+        FormatError.InvalidDispositionType => 0u64,
+    }
+    buf.truncate(written)
+    buf.into_str_lossy()
+}
+
+/// Owned RFC 6266 / RFC 8187 formatter for `inline; filename="..."; filename*=UTF-8''...`.
+pub fn format_inline(filename: str) -> str {
+    let needed: u64 = measure_formatted_len(6u64, filename)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(needed)
+    let written: u64 = format_inline_into(filename, mut buf.slice_mut(0u64, needed)) catch {
+        FormatError.BufferTooSmall { .. } => 0u64,
+        FormatError.InvalidDispositionType => 0u64,
+    }
+    buf.truncate(written)
+    buf.into_str_lossy()
+}
+
+/// Owned RFC 6266 / RFC 8187 formatter for an arbitrary disposition token.
+pub fn format_disposition(disp: str, filename: str) -> str fails { FormatError } {
+    if !is_valid_token_range(disp, 0u64, disp.len()) {
+        fail .InvalidDispositionType
+    }
+    let needed: u64 = measure_formatted_len(disp.len(), filename)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(needed)
+    let written: u64 = format_disposition_into(disp, filename, mut buf.slice_mut(0u64, needed))?
+    buf.truncate(written)
+    buf.into_str_lossy()
+}

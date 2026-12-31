@@ -1,0 +1,388 @@
+/// 256-byte lookup tables (RFC 9110 `tchar`, RFC 8187 `attr-char`, hex nibbles,
+/// ASCII whitespace, branchless lowercase, Windows-1252 `0x80..=0x9F`) and
+/// zero-allocation charset / byte helpers for `content_disposition`.
+namespace content_disposition
+
+// ---------------------------------------------------------------------------
+// 256-byte Lookup Tables
+// ---------------------------------------------------------------------------
+
+/// RFC 9110 §5.6.2 `tchar`:
+/// `! # $ % & ' * + - . ^ _ ` | ~ 0-9 A-Z a-z` (77 bytes).
+pub const TCHAR_LUT: [u8; 256] = [
+    // 0x00..0x0F
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 0x10..0x1F
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 0x20..0x2F: ' ' ! " # $ % & ' ( ) * + , - . /
+    0u8, 1u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 1u8, 1u8, 0u8, 1u8, 1u8, 0u8,
+    // 0x30..0x3F: 0-9 : ; < = > ?
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 0x40..0x4F: @ A-O
+    0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    // 0x50..0x5F: P-Z [ \ ] ^ _
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 1u8, 1u8,
+    // 0x60..0x6F: ` a-o
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    // 0x70..0x7F: p-z { | } ~ DEL
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8,
+    // 0x80..0xFF
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+/// RFC 8187 §3.2.1 `attr-char`:
+/// `ALPHA / DIGIT / ! # $ & + - . ^ _ ` | ~` (74 bytes; `tchar` without `% ' *`).
+pub const ATTR_CHAR_LUT: [u8; 256] = [
+    // 0x00..0x0F
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 0x10..0x1F
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 0x20..0x2F: ' ' ! " # $ % & ' ( ) * + , - . /
+    0u8, 1u8, 0u8, 1u8, 1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 1u8, 0u8,
+    // 0x30..0x3F: 0-9 : ; < = > ?
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 0x40..0x4F: @ A-O
+    0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    // 0x50..0x5F: P-Z [ \ ] ^ _
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 1u8, 1u8,
+    // 0x60..0x6F: ` a-o
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    // 0x70..0x7F: p-z { | } ~ DEL
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8,
+    // 0x80..0xFF
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+/// ASCII hex digit to nibble (`0..=15`), or `0xFF` for non-hex bytes.
+pub const HEX_LUT: [u8; 256] = [
+    // 0x00..0x2F
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    // 0x30..0x3F: '0'..'9'
+    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    // 0x40..0x4F: '@' 'A'..'F'
+    0xFFu8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    // 0x50..0x5F
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    // 0x60..0x6F: '`' 'a'..'f'
+    0xFFu8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    // 0x70..0xFF (144 bytes = 18 rows of 8)
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+]
+
+/// ASCII whitespace LUT (`\t`, `\n`, `\v`, `\f`, `\r`, `' '`).
+pub const WS_LUT: [u8; 256] = [
+    // 0x00..0x0F: 0x09..=0x0D are whitespace
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8,
+    // 0x10..0x1F
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 0x20..0x2F: 0x20 is space
+    1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 0x30..0xFF
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+/// Uppercase hexadecimal digits for RFC 8187 `%XX` percent-encoding.
+pub const HEX_UPPER: [u8; 16] = [
+    0x30u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8,
+    0x38u8, 0x39u8, 0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8,
+]
+
+/// WHATWG Windows-1252 mapping for bytes `0x80..=0x9F`.
+pub const WIN1252_80_9F: [u32; 32] = [
+    0x20ACu32, 0x0081u32, 0x201Au32, 0x0192u32, 0x201Eu32, 0x2026u32, 0x2020u32, 0x2021u32,
+    0x02C6u32, 0x2030u32, 0x0160u32, 0x2039u32, 0x0152u32, 0x008Du32, 0x017Du32, 0x008Fu32,
+    0x0090u32, 0x2018u32, 0x2019u32, 0x201Cu32, 0x201Du32, 0x2022u32, 0x2013u32, 0x2014u32,
+    0x02DCu32, 0x2122u32, 0x0161u32, 0x203Au32, 0x0153u32, 0x009Du32, 0x017Eu32, 0x0178u32,
+]
+
+// ---------------------------------------------------------------------------
+// Character / Byte Classification Helpers
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if `b` is an RFC 9110 §5.6.2 `tchar`.
+@inline(always)
+pub fn is_tchar(b: u8) -> bool {
+    TCHAR_LUT[b.to_u64()] != 0u8
+}
+
+/// Returns `true` if `b` is an RFC 8187 §3.2.1 `attr-char`.
+@inline(always)
+pub fn is_attr_char(b: u8) -> bool {
+    ATTR_CHAR_LUT[b.to_u64()] != 0u8
+}
+
+/// Returns `0..=15` for ASCII hex digits, or `0xFF` otherwise.
+@inline(always)
+pub fn hex_nibble(b: u8) -> u8 {
+    HEX_LUT[b.to_u64()]
+}
+
+/// Returns `true` if `b` is ASCII whitespace (`\t\n\v\f\r `).
+@inline(always)
+pub fn is_ascii_ws(b: u8) -> bool {
+    WS_LUT[b.to_u64()] != 0u8
+}
+
+/// Branchless-style ASCII lowercase conversion.
+@inline(always)
+pub fn ascii_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+/// Trim leading and trailing ASCII whitespace on `data[start..end]`.
+@inline(always)
+priv fn trim_ws_range(data: [u8], start: u64, end: u64) -> (u64, u64) {
+    let s: u64 = start
+    let e: u64 = end
+    while s < e && WS_LUT[data[s].to_u64()] != 0u8 {
+        s += 1u64
+    }
+    while e > s && WS_LUT[data[e - 1u64].to_u64()] != 0u8 {
+        e -= 1u64
+    }
+    (s, e)
+}
+
+/// Returns `true` if all bytes in `data[start..end]` are ASCII whitespace.
+@inline(always)
+priv fn all_ws_range(data: [u8], start: u64, end: u64) -> bool {
+    let i: u64 = start
+    while i < end {
+        if WS_LUT[data[i].to_u64()] == 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` if `data[start..end]` is a non-empty RFC 9110 `token`.
+pub fn is_valid_token_range(data: [u8], start: u64, end: u64) -> bool {
+    if start >= end || end > data.len() {
+        return false
+    }
+    let i: u64 = start
+    while i < end {
+        if TCHAR_LUT[data[i].to_u64()] == 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Copy `count` bytes from `src[src_start..src_start+count]` into `dst[dst_start..]`.
+@inline(always)
+priv fn copy_bytes(src: [u8], src_start: u64, mut dst: [u8], dst_start: u64, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        dst[dst_start + i] = src[src_start + i]
+        i += 1u64
+    }
+}
+
+/// Copy `count` bytes from `src[src_start..]` into `dst[dst_start..]`, ASCII-lowercasing.
+@inline(always)
+priv fn copy_lower_bytes(src: [u8], src_start: u64, mut dst: [u8], dst_start: u64, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        dst[dst_start + i] = ascii_lower(src[src_start + i])
+        i += 1u64
+    }
+}
+
+/// ASCII case-insensitive equality between two byte ranges in the same buffer.
+@inline(always)
+priv fn eq_range_icase(data: [u8], a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    let alen: u64 = a_end - a_start
+    if alen != b_end - b_start {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < alen {
+        if ascii_lower(data[a_start + i]) != ascii_lower(data[b_start + i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Write Unicode scalar `cp` (`0..=0xFFFF`) as UTF-8 into `out[at..]`.
+/// Returns number of bytes written (1, 2, or 3), or `0` if buffer too small.
+@inline(always)
+priv fn write_bmp_utf8(cp: u32, mut out: [u8], at: u64) -> u64 {
+    let cap: u64 = out.len()
+    if cp < 0x80u32 {
+        if at + 1u64 > cap {
+            return 0u64
+        }
+        out[at] = cp.to_u8()
+        1u64
+    } else if cp < 0x800u32 {
+        if at + 2u64 > cap {
+            return 0u64
+        }
+        out[at] = (0xC0u32 | (cp >> 6u32)).to_u8()
+        out[at + 1u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        2u64
+    } else {
+        if at + 3u64 > cap {
+            return 0u64
+        }
+        out[at] = (0xE0u32 | (cp >> 12u32)).to_u8()
+        out[at + 1u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+        out[at + 2u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        3u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 5987 / RFC 8187 Charset Classification
+// ---------------------------------------------------------------------------
+
+/// Supported character encodings for RFC 5987 / RFC 8187 / RFC 2231 `ext-value`.
+@derive(Copy, Eq, Hash, Show)
+pub enum CharsetKind {
+    /// UTF-8 (`utf-8`, `utf8`, `unicode-1-1-utf-8`).
+    Utf8,
+    /// ISO-8859-1 / Latin-1 (`iso-8859-1`, `iso8859-1`, `iso88591`, `latin1`, `l1`, ...).
+    Iso88591,
+    /// Windows-1252 (`windows-1252`, `cp1252`, `x-cp1252`).
+    Windows1252,
+    /// 7-bit US-ASCII (`us-ascii`, `ascii`, `ansi_x3.4-1968`).
+    UsAscii,
+}
+
+/// Parse an RFC 8187 / WHATWG charset label in `bytes[start..end]` with zero allocations.
+pub fn parse_charset_bytes(bytes: [u8], start: u64, end: u64) -> Option<CharsetKind> {
+    if end > bytes.len() || start > end {
+        return .None
+    }
+    let (s, e) = trim_ws_range(bytes, start, end)
+    let n: u64 = e - s
+    if n == 0u64 {
+        return .None
+    }
+    if n == 5u64 && std.bytes.eq_ignore_ascii_case(bytes, s, e, "utf-8") {
+        return .Some(.Utf8)
+    }
+    if n == 4u64 && std.bytes.eq_ignore_ascii_case(bytes, s, e, "utf8") {
+        return .Some(.Utf8)
+    }
+    if n == 10u64 && std.bytes.eq_ignore_ascii_case(bytes, s, e, "iso-8859-1") {
+        return .Some(.Iso88591)
+    }
+    if n == 6u64 {
+        if std.bytes.eq_ignore_ascii_case(bytes, s, e, "latin1") {
+            return .Some(.Iso88591)
+        }
+        if std.bytes.eq_ignore_ascii_case(bytes, s, e, "cp1252") {
+            return .Some(.Windows1252)
+        }
+        if std.bytes.eq_ignore_ascii_case(bytes, s, e, "ibm819") {
+            return .Some(.Iso88591)
+        }
+    }
+    if n == 8u64 {
+        if std.bytes.eq_ignore_ascii_case(bytes, s, e, "us-ascii") {
+            return .Some(.UsAscii)
+        }
+        if std.bytes.eq_ignore_ascii_case(bytes, s, e, "iso88591") {
+            return .Some(.Iso88591)
+        }
+        if std.bytes.eq_ignore_ascii_case(bytes, s, e, "x-cp1252") {
+            return .Some(.Windows1252)
+        }
+    }
+    if n == 12u64 && std.bytes.eq_ignore_ascii_case(bytes, s, e, "windows-1252") {
+        return .Some(.Windows1252)
+    }
+    if n == 5u64 {
+        if std.bytes.eq_ignore_ascii_case(bytes, s, e, "ascii") {
+            return .Some(.UsAscii)
+        }
+        if std.bytes.eq_ignore_ascii_case(bytes, s, e, "cp819") {
+            return .Some(.Iso88591)
+        }
+    }
+    if n == 9u64 && std.bytes.eq_ignore_ascii_case(bytes, s, e, "iso8859-1") {
+        return .Some(.Iso88591)
+    }
+    if n == 10u64 {
+        if std.bytes.eq_ignore_ascii_case(bytes, s, e, "iso_8859-1") {
+            return .Some(.Iso88591)
+        }
+        if std.bytes.eq_ignore_ascii_case(bytes, s, e, "iso-ir-100") {
+            return .Some(.Iso88591)
+        }
+    }
+    if n == 2u64 && std.bytes.eq_ignore_ascii_case(bytes, s, e, "l1") {
+        return .Some(.Iso88591)
+    }
+    if n == 11u64 && std.bytes.eq_ignore_ascii_case(bytes, s, e, "csisolatin1") {
+        return .Some(.Iso88591)
+    }
+    if n == 14u64 && std.bytes.eq_ignore_ascii_case(bytes, s, e, "ansi_x3.4-1968") {
+        return .Some(.UsAscii)
+    }
+    if n == 15u64 && std.bytes.eq_ignore_ascii_case(bytes, s, e, "iso_8859-1:1987") {
+        return .Some(.Iso88591)
+    }
+    if n == 17u64 && std.bytes.eq_ignore_ascii_case(bytes, s, e, "unicode-1-1-utf-8") {
+        return .Some(.Utf8)
+    }
+    .None
+}

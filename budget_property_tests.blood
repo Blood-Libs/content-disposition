@@ -1,0 +1,439 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs, `std.Tape` property
+/// tests, and zero-trap fuzz suites for `content_disposition`.
+namespace content_disposition
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Zero-Allocation Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_parse_bytes() -> u64 {
+    let v1: ContentDispositionView = parse_bytes("inline")
+    let v2: ContentDispositionView = parse_bytes("ATTACHMENT; filename=\"report.pdf\"")
+    let v3: ContentDispositionView = parse_bytes(" form-data ; name=\"avatar\" ; filename=\"pic.png\" ")
+    let v4: ContentDispositionView = parse_bytes("X-Custom-Type; foo=bar")
+    let v5: ContentDispositionView = parse_bytes("")
+    let v6: ContentDispositionView = parse_bytes_range("00attachment; filename=a.txt99", 2u64, 28u64)
+
+    assert v1.is_inline()
+    assert v2.is_attachment()
+    assert v3.is_form_data()
+    assert v4.is_extension()
+    assert v5.is_extension()
+    assert v6.is_attachment()
+
+    let lo: [u8; 32] = [0u8; 32]
+    let n: u64 = v4.write_disposition_lower_into("X-Custom-Type; foo=bar", mut lo) catch {
+        FormatError.BufferTooSmall { .. } => 0u64,
+        FormatError.InvalidDispositionType => 0u64,
+    }
+    assert n == 13u64 && std.bytes.eq(lo[0u64..n], "x-custom-type")
+
+    v1.kind.code() + v2.kind.code() + v3.kind.code() + v4.kind.code() + n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_param_iter() -> u64 {
+    let hdr: str = "attachment; size=42; filename=\"a;b\\\"c\\\\d.txt\"; filename*=UTF-8''ok%20.txt; broken; ; x=1"
+    let v: ContentDispositionView = parse_bytes(hdr)
+    let count: u64 = v.param_count(hdr)
+    assert count == 4u64
+    assert !v.has_duplicate_params(hdr)
+
+    let it: ParamIter = v.params()
+    let total_val_len: u64 = 0u64
+    while it.next(hdr) is .Some(sp) {
+        total_val_len += sp.value_len()
+    }
+    assert v.find_param(hdr, "size").is_some()
+    total_val_len + count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_extract_filename_full() -> u64 {
+    let out: [u8; 256] = [0u8; 256]
+    let total: u64 = 0u64
+
+    let h1: str = "attachment; filename=\"report.pdf\""
+    let .Some(n1) = extract_filename_full_into(h1, mut out) else { return 0u64 }
+    assert std.bytes.eq(out[0u64..n1], "report.pdf")
+    total += n1
+
+    let h2: str = "attachment; filename=\"fallback.pdf\"; filename*=UTF-8''relat%C3%B3rio%202026.pdf"
+    let .Some(n2) = extract_filename_full_into(h2, mut out) else { return 0u64 }
+    assert std.bytes.eq(out[0u64..n2], "relatório 2026.pdf")
+    total += n2
+
+    let h3: str = "attachment; filename*=iso-8859-1'en'%A3%20rates.pdf"
+    let .Some(n3) = extract_filename_full_into(h3, mut out) else { return 0u64 }
+    assert std.bytes.eq(out[0u64..n3], "£ rates.pdf")
+    total += n3
+
+    let h4: str = "attachment; filename*0*=utf-8''%E2%82%AC%20; filename*1*=rates.pdf"
+    let .Some(n4) = extract_filename_full_into(h4, mut out) else { return 0u64 }
+    assert std.bytes.eq(out[0u64..n4], "€ rates.pdf")
+    total += n4
+
+    let h5: str = "attachment; filename=\"\\\"quoted\\\"\\\\file.txt\""
+    let .Some(n5) = extract_filename_full_into(h5, mut out) else { return 0u64 }
+    assert std.bytes.eq(out[0u64..n5], "\"quoted\"\\file.txt")
+    total += n5
+
+    let h6: str = "form-data; name=\"avatar\"; filename=\"pic.png\""
+    let .Some(n6) = extract_name_into(h6, mut out) else { return 0u64 }
+    assert std.bytes.eq(out[0u64..n6], "avatar")
+    total += n6
+
+    // Error / None paths must also allocate zero heap bytes
+    assert extract_filename_full_into("inline", mut out).is_none()
+    assert extract_filename_full_into("attachment; filename*=BOGUS''abc", mut out).is_none()
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_extract_filename_sanitized() -> u64 {
+    let out: [u8; 256] = [0u8; 256]
+    let total: u64 = 0u64
+
+    let .Some(n1) = extract_filename_into("attachment; filename=\"../../etc/passwd\"", mut out) else { return 0u64 }
+    assert std.bytes.eq(out[0u64..n1], "passwd")
+    total += n1
+
+    let .Some(n2) = extract_filename_into("attachment; filename*=UTF-8''C%3A%5CWindows%5Cwin.ini", mut out) else { return 0u64 }
+    assert std.bytes.eq(out[0u64..n2], "win.ini")
+    total += n2
+
+    let .Some(n3) = extract_filename_into("attachment; filename*=UTF-8''ok%00%0A%0D%7F.pdf", mut out) else { return 0u64 }
+    assert std.bytes.eq(out[0u64..n3], "ok.pdf")
+    total += n3
+
+    assert extract_filename_into("attachment; filename=\"..\"", mut out).is_none()
+    assert extract_filename_into("attachment; filename=\".\"", mut out).is_none()
+    assert extract_filename_into("attachment; filename=\"///\"", mut out).is_none()
+    assert extract_filename_into("attachment; filename*=UTF-8''%00%01%0A", mut out).is_none()
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_format_into() -> u64 fails { FormatError } {
+    let out: [u8; 256] = [0u8; 256]
+    let n1: u64 = format_attachment_into("report.pdf", mut out)?
+    let n2: u64 = format_attachment_into("relatório 2026.pdf", mut out)?
+    let n3: u64 = format_inline_into("a \"q\" \\ ; %.png", mut out)?
+    let n4: u64 = format_form_data_into("upload", .Some("foto.jpg"), mut out)?
+
+    let tiny: [u8; 8] = [0u8; 8]
+    assert (try format_attachment_into("report.pdf", mut tiny)).is_err()
+    assert (try format_disposition_into("bad disp", "a.txt", mut out)).is_err()
+    n1 + n2 + n3 + n4
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_full_roundtrip_pipeline() -> u64 fails { FormatError } {
+    let hdr_buf: [u8; 256] = [0u8; 256]
+    let dec_buf: [u8; 128] = [0u8; 128]
+    let san_buf: [u8; 128] = [0u8; 128]
+
+    let orig: str = "relatório \"2026\" (final).pdf"
+    let hlen: u64 = format_attachment_into(orig, mut hdr_buf)?
+    let view: ContentDispositionView = parse_bytes(hdr_buf[0u64..hlen])
+    assert view.is_attachment()
+
+    let .Some(flen) = view.extract_filename_full_into(hdr_buf[0u64..hlen], mut dec_buf) else { return 0u64 }
+    assert std.bytes.eq(dec_buf[0u64..flen], orig)
+
+    let .Some(slen) = view.extract_filename_into(hdr_buf[0u64..hlen], mut san_buf) else { return 0u64 }
+    assert std.bytes.eq(san_buf[0u64..slen], orig)
+    hlen + flen + slen
+}
+
+test "budget_zero_alloc_parse_bytes" {
+    assert proof_zero_alloc_parse_bytes() == 23u64
+}
+
+test "budget_zero_alloc_param_iter" {
+    assert proof_zero_alloc_param_iter() > 30u64
+}
+
+test "budget_zero_alloc_extract_filename_full" {
+    assert proof_zero_alloc_extract_filename_full() > 60u64
+}
+
+test "budget_zero_alloc_extract_filename_sanitized" {
+    assert proof_zero_alloc_extract_filename_sanitized() == 19u64
+}
+
+test "budget_zero_alloc_format_into" {
+    assert proof_zero_alloc_format_into()? > 200u64
+}
+
+test "budget_zero_alloc_full_roundtrip_pipeline" {
+    assert proof_zero_alloc_full_roundtrip_pipeline()? > 100u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property Tests
+// ---------------------------------------------------------------------------
+
+priv fn build_utf8_filename(mut t: std.Tape) -> str {
+    let segs: [str; 22] = [
+        "a", "Z", "0", "9", ".", "_", "-", " ", "\"", "\\", ";", "%", "'", "*",
+        "/", "é", "ã", "£", "€", "日", "🚀", "\n",
+    ]
+    let count: u64 = t.pick(24u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < count {
+        b.push_str(segs[t.pick(22u64)])
+        i += 1u64
+    }
+    b.into_str_lossy()
+}
+
+test "property_format_attachment_parse_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let name: str = build_utf8_filename(mut t)
+
+    // Zero-alloc path
+    let hdr_buf: [u8; 512] = [0u8; 512]
+    let dec_buf: [u8; 256] = [0u8; 256]
+    let hlen: u64 = format_attachment_into(name, mut hdr_buf)?
+    let view: ContentDispositionView = parse_bytes(hdr_buf[0u64..hlen])
+    assert view.is_attachment()
+    let .Some(dlen) = view.extract_filename_full_into(hdr_buf[0u64..hlen], mut dec_buf) else {
+        assert false
+        return
+    }
+    assert dlen == name.len() && std.bytes.eq(dec_buf[0u64..dlen], name)
+
+    // Owned path agrees bit-for-bit
+    let hdr_owned: str = format_attachment(name)
+    assert std.bytes.eq(hdr_buf[0u64..hlen], hdr_owned)
+    let parsed: ParsedContentDisposition = parse_content_disposition(hdr_owned)
+    assert parsed.disposition_type() == .Attachment
+    assert parsed.filename_full() == .Some(name)
+}
+
+test "property_format_inline_parse_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let name: str = build_utf8_filename(mut t)
+    let hdr: str = format_inline(name)
+    let parsed: ParsedContentDisposition = parse_content_disposition(hdr)
+    assert parsed.disposition_type() == .Inline
+    assert parsed.filename_full() == .Some(name)
+
+    // Sanitized output, when present, must contain neither '/' nor '\\'
+    if parsed.filename() is .Some(san) {
+        assert !san.contains("/")
+        assert !san.contains("\\")
+        assert san != "" && san != "." && san != ".."
+    }
+}
+
+test "property_sanitized_filename_invariants_and_idempotence" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(64u64)
+    let raw: Vec<u8> = Vec.with_capacity(len)
+    let alphabet: [u8; 24] = [
+        0x2Fu8, 0x5Cu8, 0x2Eu8, 0x20u8, 0x00u8, 0x09u8, 0x0Au8, 0x0Du8,
+        0x1Fu8, 0x7Fu8, 0x61u8, 0x62u8, 0x7Au8, 0x30u8, 0x5Fu8, 0x2Du8,
+        0x22u8, 0x3Bu8, 0x25u8, 0xC3u8, 0xA9u8, 0xE2u8, 0x82u8, 0xACu8,
+    ]
+    let i: u64 = 0u64
+    while i < len {
+        let b: u8 = if t.pick(4u64) == 0u64 {
+            t.pick(256u64).to_u8()
+        } else {
+            alphabet[t.pick(24u64)]
+        }
+        raw.push(b)
+        i += 1u64
+    }
+
+    let out1: [u8; 128] = [0u8; 128]
+    let out2: [u8; 128] = [0u8; 128]
+    let out_inpl: [u8; 128] = [0u8; 128]
+    let ci: u64 = 0u64
+    while ci < len {
+        out_inpl[ci] = raw[ci]
+        ci += 1u64
+    }
+    let r1: Option<u64> = sanitize_filename_into(raw.view_of(), mut out1)
+    let r_inpl: Option<u64> = sanitize_filename_in_place(mut out_inpl, len)
+    assert r1 == r_inpl
+    if r1 is .Some(n1) {
+        assert n1 > 0u64 && n1 <= len
+        assert std.bytes.eq(out1[0u64..n1], out_inpl[0u64..n1])
+        // Never ".", "..", leading/trailing space, '/', '\', C0, or DEL
+        assert !(n1 == 1u64 && out1[0u64] == 0x2Eu8)
+        assert !(n1 == 2u64 && out1[0u64] == 0x2Eu8 && out1[1u64] == 0x2Eu8)
+        assert out1[0u64] != 0x20u8 && out1[n1 - 1u64] != 0x20u8
+        let k: u64 = 0u64
+        while k < n1 {
+            let b: u8 = out1[k]
+            assert b != 0x2Fu8
+            assert b != 0x5Cu8
+            assert b >= 0x20u8 && b != 0x7Fu8
+            k += 1u64
+        }
+        // Idempotent: sanitize(sanitize(x)) == sanitize(x)
+        let .Some(n2) = sanitize_filename_into(out1[0u64..n1], mut out2) else {
+            assert false
+            return
+        }
+        assert n2 == n1 && std.bytes.eq(out1[0u64..n1], out2[0u64..n2])
+    }
+}
+
+test "property_zero_alloc_matches_owned_api" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let disps: [str; 6] = ["inline", "attachment", "ATTACHMENT", "form-data", "Form-Data", "X-Custom"]
+    let disp: str = disps[t.pick(6u64)].clone()
+    let name: str = build_utf8_filename(mut t)
+
+    let hdr: str = match t.pick(4u64) {
+        0u64 => disp.clone(),
+        1u64 => {
+            let f: str = format_disposition(disp, name) catch {
+                FormatError.BufferTooSmall { .. } => disp.clone(),
+                FormatError.InvalidDispositionType => disp.clone(),
+            }
+            move f
+        },
+        2u64 => "$disp; filename=\"report_${t.pick(100u64)}.pdf\"",
+        _ => "$disp; filename*=iso-8859-1'en'%A3%20item_${t.pick(100u64)}.txt",
+    }
+
+    let owned: ParsedContentDisposition = parse_content_disposition(hdr)
+    let view: ContentDispositionView = parse_bytes(hdr)
+    assert view.kind == owned.disposition_kind()
+
+    let full_buf: [u8; 256] = [0u8; 256]
+    let san_buf: [u8; 256] = [0u8; 256]
+    let r_full: Option<u64> = view.extract_filename_full_into(hdr, mut full_buf)
+    let r_san: Option<u64> = view.extract_filename_into(hdr, mut san_buf)
+
+    match owned.filename_full() {
+        .Some(want) => {
+            assert r_full is .Some(n) && n == want.len() && std.bytes.eq(full_buf[0u64..n], want)
+        },
+        .None => assert r_full.is_none(),
+    }
+    match owned.filename() {
+        .Some(want) => {
+            assert r_san is .Some(n) && n == want.len() && std.bytes.eq(san_buf[0u64..n], want)
+        },
+        .None => assert r_san.is_none(),
+    }
+}
+
+test "property_rfc8187_decoded_output_always_valid_utf8" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let charsets: [str; 5] = ["UTF-8", "iso-8859-1", "windows-1252", "us-ascii", "bogus"]
+    let cs: str = charsets[t.pick(5u64)]
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    b.push_str(cs)
+    b.push_str("'en'")
+    let n: u64 = t.pick(20u64)
+    let i: u64 = 0u64
+    while i < n {
+        if t.pick(2u64) == 0u64 {
+            let byte: u8 = t.pick(256u64).to_u8()
+            b.push_byte(0x25u8)
+            b.push_byte(HEX_UPPER[(byte >> 4u8).to_u64()])
+            b.push_byte(HEX_UPPER[(byte & 0x0Fu8).to_u64()])
+        } else {
+            let ch: u8 = (0x21u64 + t.pick(90u64)).to_u8()
+            b.push_byte(ch)
+        }
+        i += 1u64
+    }
+    let out: [u8; 256] = [0u8; 256]
+    let res: Option<u64> = decode_ext_value_into(b.view_of(), 0u64, b.len(), mut out)
+    if cs == "bogus" {
+        assert res.is_none()
+    } else if cs == "iso-8859-1" || cs == "windows-1252" {
+        assert res is .Some(w) && std.bytes.is_valid_utf8_range(out, 0u64, w)
+    } else {
+        assert res.is_none() || (res is .Some(w) && std.bytes.is_valid_utf8_range(out, 0u64, w))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzz Tests
+// ---------------------------------------------------------------------------
+
+test "fuzz_arbitrary_bytes_parse_and_extract_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(96u64)
+    let raw: Vec<u8> = Vec.with_capacity(len)
+    let alphabet: [u8; 28] = [
+        0x3Bu8, 0x3Du8, 0x22u8, 0x5Cu8, 0x27u8, 0x25u8, 0x2Au8, 0x2Fu8,
+        0x20u8, 0x09u8, 0x0Au8, 0x00u8, 0x66u8, 0x69u8, 0x6Cu8, 0x65u8,
+        0x6Eu8, 0x61u8, 0x6Du8, 0x30u8, 0x31u8, 0x41u8, 0x46u8, 0x2Eu8,
+        0x7Fu8, 0x80u8, 0xC3u8, 0xFFu8,
+    ]
+    let i: u64 = 0u64
+    while i < len {
+        let b: u8 = if t.pick(4u64) == 0u64 {
+            t.pick(256u64).to_u8()
+        } else {
+            alphabet[t.pick(28u64)]
+        }
+        raw.push(b)
+        i += 1u64
+    }
+
+    let sl: [u8] = raw.view_of()
+    let view: ContentDispositionView = parse_bytes(sl)
+    let _ = view.param_count(sl)
+    let _ = view.has_duplicate_params(sl)
+
+    let out: [u8; 256] = [0u8; 256]
+    let _ = view.extract_filename_full_into(sl, mut out)
+    let r_san: Option<u64> = view.extract_filename_into(sl, mut out)
+    if r_san is .Some(n) {
+        let k: u64 = 0u64
+        while k < n {
+            assert out[k] != 0x2Fu8 && out[k] != 0x5Cu8 && out[k] >= 0x20u8 && out[k] != 0x7Fu8
+            k += 1u64
+        }
+    }
+    let _ = view.extract_name_into(sl, mut out)
+    assert sl.len() == len
+}
+
+test "fuzz_small_output_buffers_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let name: str = build_utf8_filename(mut t)
+    let hdr: str = format_attachment(name)
+    let cap: u64 = t.pick(16u64)
+    let small: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+    let _ = extract_filename_full_into(hdr, mut small.slice_mut(0u64, cap))
+    let _ = extract_filename_into(hdr, mut small.slice_mut(0u64, cap))
+    let _ = sanitize_filename_into(name, mut small.slice_mut(0u64, cap))
+    let _ = try format_attachment_into(name, mut small.slice_mut(0u64, cap))
+    assert cap < 16u64
+}
+
+test "fuzz_mutated_formatted_headers_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let name: str = build_utf8_filename(mut t)
+    let hdr_buf: [u8; 512] = [0u8; 512]
+    let hlen: u64 = format_attachment_into(name, mut hdr_buf)?
+    assert hlen > 0u64
+    // Mutate up to 2 bytes and truncate to arbitrary length
+    let idx1: u64 = t.pick(hlen)
+    hdr_buf[idx1] = t.pick(256u64).to_u8()
+    let idx2: u64 = t.pick(hlen)
+    hdr_buf[idx2] = t.pick(256u64).to_u8()
+    let cut: u64 = t.pick(hlen + 1u64)
+
+    let view: ContentDispositionView = parse_bytes(hdr_buf[0u64..cut])
+    let out: [u8; 256] = [0u8; 256]
+    let _ = view.extract_filename_full_into(hdr_buf[0u64..cut], mut out)
+    let _ = view.extract_filename_into(hdr_buf[0u64..cut], mut out)
+    let s_lossy: str = std.bytes.Bytes.from_vec(hdr_buf[0u64..cut].to_vec()).into_str_lossy()
+    let _ = parse_content_disposition(s_lossy)
+    assert cut <= hlen
+}

@@ -1,0 +1,900 @@
+/// Zero-allocation HTTP `Content-Disposition` parser, quote-aware parameter
+/// iterator, RFC 5987 / RFC 8187 / RFC 2231 decoder, and anti-path-traversal
+/// filename sanitizer (`@budget(max_heap_allocs: 0)`).
+namespace content_disposition
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Header & Parameter Parsing
+// ---------------------------------------------------------------------------
+
+/// Classify trimmed disposition bytes `input[s..e]` into [[DispositionKind]].
+@inline(always)
+priv fn classify_disposition(input: [u8], s: u64, e: u64) -> DispositionKind {
+    let n: u64 = e - s
+    if n == 10u64 && std.bytes.eq_ignore_ascii_case(input, s, e, "attachment") {
+        .Attachment
+    } else if n == 6u64 && std.bytes.eq_ignore_ascii_case(input, s, e, "inline") {
+        .Inline
+    } else if n == 9u64 && std.bytes.eq_ignore_ascii_case(input, s, e, "form-data") {
+        .FormData
+    } else {
+        .Extension
+    }
+}
+
+/// Parse a `Content-Disposition` header byte subrange `input[start..end]` with
+/// zero heap allocations.
+pub fn parse_bytes_range(input: [u8], start: u64, end: u64) -> ContentDispositionView {
+    let lim: u64 = if end <= input.len() { end } else { input.len() }
+    let s0: u64 = if start <= lim { start } else { lim }
+    let semi: u64 = std.bytes.find_byte(input, s0, lim, 0x3Bu8)
+    let (ds, de) = trim_ws_range(input, s0, semi)
+    let pstart: u64 = if semi < lim { semi + 1u64 } else { lim }
+    ContentDispositionView {
+        kind: classify_disposition(input, ds, de),
+        disp_start: ds,
+        disp_end: de,
+        params_start: pstart,
+        input_end: lim,
+    }
+}
+
+/// Parse a `Content-Disposition` header byte slice with zero heap allocations.
+@inline(always)
+pub fn parse_bytes(input: [u8]) -> ContentDispositionView {
+    parse_bytes_range(input, 0u64, input.len())
+}
+
+/// Advance [[ParamIter]] to the next syntactically valid `key=value` parameter
+/// in `input`, handling RFC 9110 quoted-strings (`\"`, `\\`, and `;` inside quotes).
+pub fn ParamIter.next(mut it: ParamIter, input: [u8]) -> Option<ParamSpan> {
+    let lim: u64 = if it.end <= input.len() { it.end } else { input.len() }
+    while it.pos < lim {
+        // Skip leading whitespace and empty `;` segments.
+        while it.pos < lim {
+            let b: u8 = input[it.pos]
+            if b == 0x3Bu8 || WS_LUT[b.to_u64()] != 0u8 {
+                it.pos += 1u64
+            } else {
+                break
+            }
+        }
+        if it.pos >= lim {
+            return .None
+        }
+
+        let k_start: u64 = it.pos
+        // Scan for '=' (0x3D) or ';' (0x3B)
+        let sep: u64 = std.bytes.find_byte2(input, k_start, lim, 0x3Du8, 0x3Bu8)
+        if sep >= lim {
+            it.pos = lim
+            return .None
+        }
+        if input[sep] == 0x3Bu8 {
+            // Parameter without '=' — skip malformed segment
+            it.pos = sep + 1u64
+            continue
+        }
+
+        // Trim trailing whitespace on parameter name
+        let k_end: u64 = sep
+        while k_end > k_start && WS_LUT[input[k_end - 1u64].to_u64()] != 0u8 {
+            k_end -= 1u64
+        }
+
+        // Skip leading whitespace after '='
+        let p: u64 = sep + 1u64
+        while p < lim && WS_LUT[input[p].to_u64()] != 0u8 {
+            p += 1u64
+        }
+
+        let v_start: u64 = p
+        let v_end: u64 = p
+        let quoted: bool = false
+        let has_escapes: bool = false
+
+        if p < lim && input[p] == 0x22u8 {
+            // Quoted-string: scan for closing '"' or '\' escape
+            quoted = true
+            v_start = p + 1u64
+            let q: u64 = v_start
+            let closed: bool = false
+            while q < lim {
+                let hit: u64 = std.bytes.find_byte2(input, q, lim, 0x22u8, 0x5Cu8)
+                if hit >= lim {
+                    q = lim
+                    break
+                }
+                if input[hit] == 0x5Cu8 {
+                    has_escapes = true
+                    if hit + 2u64 <= lim {
+                        q = hit + 2u64
+                    } else {
+                        q = lim
+                        break
+                    }
+                } else {
+                    closed = true
+                    q = hit
+                    break
+                }
+            }
+            if !closed {
+                // Unclosed quote — malformed parameter; stop scanning
+                it.pos = lim
+                return .None
+            }
+            v_end = q
+            let next_semi: u64 = std.bytes.find_byte(input, q + 1u64, lim, 0x3Bu8)
+            it.pos = if next_semi < lim { next_semi + 1u64 } else { lim }
+            // Only whitespace is allowed between closing '"' and ';'
+            if !all_ws_range(input, q + 1u64, next_semi) {
+                continue
+            }
+        } else {
+            // Unquoted token or ext-value up to next ';'
+            let next_semi: u64 = std.bytes.find_byte(input, p, lim, 0x3Bu8)
+            it.pos = if next_semi < lim { next_semi + 1u64 } else { lim }
+            let te: u64 = next_semi
+            while te > p && WS_LUT[input[te - 1u64].to_u64()] != 0u8 {
+                te -= 1u64
+            }
+            v_start = p
+            v_end = te
+        }
+
+        if k_end <= k_start {
+            continue
+        }
+        let extended: bool = input[k_end - 1u64] == 0x2Au8
+        return .Some(ParamSpan {
+            name_start: k_start,
+            name_end: k_end,
+            value_start: v_start,
+            value_end: v_end,
+            quoted,
+            extended,
+            has_escapes,
+        })
+    }
+    .None
+}
+
+/// Count syntactically valid parameters in this header without allocating.
+pub fn ContentDispositionView.param_count(v: ContentDispositionView, input: [u8]) -> u64 {
+    let it: ParamIter = v.params()
+    let count: u64 = 0u64
+    while it.next(input) is .Some(_) {
+        count += 1u64
+    }
+    count
+}
+
+/// Returns `true` if any two parameters share the same ASCII case-insensitive name.
+pub fn ContentDispositionView.has_duplicate_params(v: ContentDispositionView, input: [u8]) -> bool {
+    let outer: ParamIter = v.params()
+    while outer.next(input) is .Some(a) {
+        let inner: ParamIter = outer
+        while inner.next(input) is .Some(b) {
+            if eq_range_icase(input, a.name_start, a.name_end, b.name_start, b.name_end) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Find the last parameter whose name matches `name` (ASCII case-insensitive).
+pub fn ContentDispositionView.find_param(
+    v: ContentDispositionView,
+    input: [u8],
+    name: str,
+) -> Option<ParamSpan> {
+    let it: ParamIter = v.params()
+    let found: Option<ParamSpan> = .None
+    while it.next(input) is .Some(sp) {
+        if sp.name_eq_ignore_ascii_case(input, name) {
+            found = .Some(sp)
+        }
+    }
+    found
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Decoding Helpers (Quoted-String, Percent, RFC 8187, RFC 2231)
+// ---------------------------------------------------------------------------
+
+/// Unescape RFC 9110 `quoted-pair` (`\X` -> `X`) from `input[start..end]` into `out[dst_at..]`.
+/// Returns new write offset on success, or `.None` if `out` is too small.
+priv fn unescape_quoted_at(
+    input: [u8],
+    start: u64,
+    end: u64,
+    mut out: [u8],
+    dst_at: u64,
+) -> Option<u64> {
+    let cap: u64 = out.len()
+    let w: u64 = dst_at
+    let p: u64 = start
+    while p < end {
+        let bs: u64 = std.bytes.find_byte(input, p, end, 0x5Cu8)
+        let chunk: u64 = bs - p
+        if chunk > 0u64 {
+            if w + chunk > cap {
+                return .None
+            }
+            copy_bytes(input, p, mut out, w, chunk)
+            w += chunk
+        }
+        if bs >= end {
+            break
+        }
+        if bs + 1u64 < end {
+            if w + 1u64 > cap {
+                return .None
+            }
+            out[w] = input[bs + 1u64]
+            w += 1u64
+            p = bs + 2u64
+        } else {
+            // Trailing lone backslash
+            if w + 1u64 > cap {
+                return .None
+            }
+            out[w] = 0x5Cu8
+            w += 1u64
+            break
+        }
+    }
+    .Some(w)
+}
+
+/// Unescape a quoted-string byte range `input[start..end]` into `out[0..]`.
+pub fn unescape_quoted_into(input: [u8], start: u64, end: u64, mut out: [u8]) -> Option<u64> {
+    if end > input.len() || start > end {
+        return .None
+    }
+    unescape_quoted_at(input, start, end, mut out, 0u64)
+}
+
+/// Decode a [[ParamSpan]] plain value (quoted or unquoted) into `out[dst_at..]`.
+@inline(always)
+priv fn decode_plain_span_at(
+    input: [u8],
+    sp: ParamSpan,
+    mut out: [u8],
+    dst_at: u64,
+) -> Option<u64> {
+    if !sp.quoted || !sp.has_escapes {
+        let n: u64 = sp.value_end - sp.value_start
+        if dst_at + n > out.len() {
+            return .None
+        }
+        copy_bytes(input, sp.value_start, mut out, dst_at, n)
+        .Some(dst_at + n)
+    } else {
+        unescape_quoted_at(input, sp.value_start, sp.value_end, mut out, dst_at)
+    }
+}
+
+/// Lenient percent-decoding + charset transcoding into UTF-8 at `out[dst_at..]`.
+///
+/// Follows `content_disposition 0.4.0` lenient percent-decoding: `%HH` with two
+/// valid ASCII hex digits decodes to a byte; incomplete or non-hex `%` sequences
+/// are preserved literally. Returns the new write offset or `.None` on buffer
+/// overflow or invalid US-ASCII byte (`>= 0x80`).
+priv fn decode_percent_charset_at(
+    input: [u8],
+    start: u64,
+    end: u64,
+    charset: CharsetKind,
+    mut out: [u8],
+    dst_at: u64,
+) -> Option<u64> {
+    let cap: u64 = out.len()
+    let w: u64 = dst_at
+    let p: u64 = start
+
+    match charset {
+        .Utf8 => {
+            while p < end {
+                let pct: u64 = std.bytes.find_byte(input, p, end, 0x25u8)
+                let chunk: u64 = pct - p
+                if chunk > 0u64 {
+                    if w + chunk > cap {
+                        return .None
+                    }
+                    copy_bytes(input, p, mut out, w, chunk)
+                    w += chunk
+                }
+                if pct >= end {
+                    break
+                }
+                if pct + 2u64 < end {
+                    let hi: u8 = HEX_LUT[input[pct + 1u64].to_u64()]
+                    let lo: u8 = HEX_LUT[input[pct + 2u64].to_u64()]
+                    if hi != 0xFFu8 && lo != 0xFFu8 {
+                        if w + 1u64 > cap {
+                            return .None
+                        }
+                        out[w] = (hi << 4u8) | lo
+                        w += 1u64
+                        p = pct + 3u64
+                        continue
+                    }
+                }
+                // Malformed or truncated '%' — preserve literal '%'
+                if w + 1u64 > cap {
+                    return .None
+                }
+                out[w] = 0x25u8
+                w += 1u64
+                p = pct + 1u64
+            }
+            .Some(w)
+        },
+        .Iso88591 => {
+            while p < end {
+                let b: u8 = input[p]
+                let dec: u8 = b
+                if b == 0x25u8 && p + 2u64 < end {
+                    let hi: u8 = HEX_LUT[input[p + 1u64].to_u64()]
+                    let lo: u8 = HEX_LUT[input[p + 2u64].to_u64()]
+                    if hi != 0xFFu8 && lo != 0xFFu8 {
+                        dec = (hi << 4u8) | lo
+                        p += 3u64
+                    } else {
+                        p += 1u64
+                    }
+                } else {
+                    p += 1u64
+                }
+                if dec < 0x80u8 {
+                    if w + 1u64 > cap {
+                        return .None
+                    }
+                    out[w] = dec
+                    w += 1u64
+                } else {
+                    if w + 2u64 > cap {
+                        return .None
+                    }
+                    out[w] = 0xC0u8 | (dec >> 6u8)
+                    out[w + 1u64] = 0x80u8 | (dec & 0x3Fu8)
+                    w += 2u64
+                }
+            }
+            .Some(w)
+        },
+        .Windows1252 => {
+            while p < end {
+                let b: u8 = input[p]
+                let dec: u8 = b
+                if b == 0x25u8 && p + 2u64 < end {
+                    let hi: u8 = HEX_LUT[input[p + 1u64].to_u64()]
+                    let lo: u8 = HEX_LUT[input[p + 2u64].to_u64()]
+                    if hi != 0xFFu8 && lo != 0xFFu8 {
+                        dec = (hi << 4u8) | lo
+                        p += 3u64
+                    } else {
+                        p += 1u64
+                    }
+                } else {
+                    p += 1u64
+                }
+                if dec < 0x80u8 {
+                    if w + 1u64 > cap {
+                        return .None
+                    }
+                    out[w] = dec
+                    w += 1u64
+                } else if dec <= 0x9Fu8 {
+                    let cp: u32 = WIN1252_80_9F[(dec - 0x80u8).to_u64()]
+                    let n_written: u64 = write_bmp_utf8(cp, mut out, w)
+                    if n_written == 0u64 {
+                        return .None
+                    }
+                    w += n_written
+                } else {
+                    if w + 2u64 > cap {
+                        return .None
+                    }
+                    out[w] = 0xC0u8 | (dec >> 6u8)
+                    out[w + 1u64] = 0x80u8 | (dec & 0x3Fu8)
+                    w += 2u64
+                }
+            }
+            .Some(w)
+        },
+        .UsAscii => {
+            while p < end {
+                let b: u8 = input[p]
+                let dec: u8 = b
+                if b == 0x25u8 && p + 2u64 < end {
+                    let hi: u8 = HEX_LUT[input[p + 1u64].to_u64()]
+                    let lo: u8 = HEX_LUT[input[p + 2u64].to_u64()]
+                    if hi != 0xFFu8 && lo != 0xFFu8 {
+                        dec = (hi << 4u8) | lo
+                        p += 3u64
+                    } else {
+                        p += 1u64
+                    }
+                } else {
+                    p += 1u64
+                }
+                if dec >= 0x80u8 || w + 1u64 > cap {
+                    return .None
+                }
+                out[w] = dec
+                w += 1u64
+            }
+            .Some(w)
+        },
+    }
+}
+
+/// Parse the `charset'language'value-chars` header of an RFC 8187 `ext-value`.
+/// Returns `.Some((charset, value_start))` or `.None` if malformed or unsupported.
+priv fn parse_ext_header(input: [u8], start: u64, end: u64) -> Option<(CharsetKind, u64)> {
+    let q1: u64 = std.bytes.find_byte(input, start, end, 0x27u8)
+    if q1 >= end {
+        return .None
+    }
+    let q2: u64 = std.bytes.find_byte(input, q1 + 1u64, end, 0x27u8)
+    if q2 >= end {
+        return .None
+    }
+    let .Some(cs) = parse_charset_bytes(input, start, q1) else {
+        return .None
+    }
+    .Some((cs, q2 + 1u64))
+}
+
+/// Decode an RFC 5987 / RFC 8187 `ext-value` (`charset'lang'percent-encoded`)
+/// from `input[start..end]` into UTF-8 bytes in `out[0..]`.
+///
+/// Rejects missing `'`, unknown charsets, invalid UTF-8 byte sequences, and
+/// buffer overflows by returning `.None`.
+pub fn decode_ext_value_into(input: [u8], start: u64, end: u64, mut out: [u8]) -> Option<u64> {
+    if end > input.len() || start > end {
+        return .None
+    }
+    let .Some((cs, val_start)) = parse_ext_header(input, start, end) else {
+        return .None
+    }
+    let .Some(written) = decode_percent_charset_at(input, val_start, end, cs, mut out, 0u64) else {
+        return .None
+    }
+    if cs == .Utf8 && !std.bytes.is_valid_utf8_range(out, 0u64, written) {
+        return .None
+    }
+    .Some(written)
+}
+
+/// Parse an RFC 2231 section index from a parameter name with known prefix length
+/// (e.g. `"filename*"` -> `prefix_len = 9`, name `"filename*0*"` -> `.Some(0)`).
+priv fn parse_cont_index(input: [u8], name_start: u64, name_end: u64, prefix_len: u64) -> Option<u64> {
+    let nlen: u64 = name_end - name_start
+    if nlen <= prefix_len {
+        return .None
+    }
+    let d_start: u64 = name_start + prefix_len
+    let d_end: u64 = if input[name_end - 1u64] == 0x2Au8 { name_end - 1u64 } else { name_end }
+    if d_end <= d_start {
+        return .None
+    }
+    // RFC 2231 §3: leading zeros disallowed except lone "0"
+    if d_end - d_start > 1u64 && input[d_start] == 0x30u8 {
+        return .None
+    }
+    let val: u64 = 0u64
+    let i: u64 = d_start
+    while i < d_end {
+        let b: u8 = input[i]
+        if b < 0x30u8 || b > 0x39u8 {
+            return .None
+        }
+        val = val * 10u64 + (b - 0x30u8).to_u64()
+        if val >= 32u64 {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(val)
+}
+
+/// Decode RFC 2231 continuation segments (`filename*0` / `filename*0*`, ...) into `out`.
+priv fn extract_filename_continuations_into(
+    v: ContentDispositionView,
+    input: [u8],
+    mut out: [u8],
+) -> Option<u64> {
+    let empty_sp: ParamSpan = ParamSpan.empty()
+    let segs: [ParamSpan; 32] = [empty_sp; 32]
+    let present: [bool; 32] = [false; 32]
+
+    let it: ParamIter = v.params()
+    while it.next(input) is .Some(sp) {
+        let nlen: u64 = sp.name_end - sp.name_start
+        if nlen > 9u64 && std.bytes.eq_ignore_ascii_case(input, sp.name_start, sp.name_start + 9u64, "filename*") {
+            if parse_cont_index(input, sp.name_start, sp.name_end, 9u64) is .Some(idx) {
+                segs[idx] = sp
+                present[idx] = true
+            }
+        }
+    }
+
+    if !present[0u64] {
+        return .None
+    }
+
+    let first: ParamSpan = segs[0u64]
+    if first.extended {
+        if first.quoted {
+            return .None
+        }
+        let .Some((cs, val0_start)) = parse_ext_header(input, first.value_start, first.value_end) else {
+            return .None
+        }
+        let .Some(w) = decode_percent_charset_at(input, val0_start, first.value_end, cs, mut out, 0u64) else {
+            return .None
+        }
+        let idx: u64 = 1u64
+        while idx < 32u64 && present[idx] {
+            let seg: ParamSpan = segs[idx]
+            if seg.extended {
+                if seg.quoted {
+                    return .None
+                }
+                let .Some(nw) = decode_percent_charset_at(input, seg.value_start, seg.value_end, cs, mut out, w) else {
+                    return .None
+                }
+                w = nw
+            } else {
+                let .Some(nw) = decode_plain_span_at(input, seg, mut out, w) else {
+                    return .None
+                }
+                w = nw
+            }
+            idx += 1u64
+        }
+        if cs == .Utf8 && !std.bytes.is_valid_utf8_range(out, 0u64, w) {
+            return .None
+        }
+        .Some(w)
+    } else {
+        let w: u64 = 0u64
+        let idx: u64 = 0u64
+        while idx < 32u64 && present[idx] {
+            let seg: ParamSpan = segs[idx]
+            if seg.extended {
+                break
+            }
+            let .Some(nw) = decode_plain_span_at(input, seg, mut out, w) else {
+                return .None
+            }
+            w = nw
+            idx += 1u64
+        }
+        .Some(w)
+    }
+}
+
+/// Extract the raw (unsanitized) decoded `filename` from an already-parsed
+/// [[ContentDispositionView]] into `out` with zero heap allocations.
+///
+/// Priority follows RFC 6266 §4.3 + RFC 2231:
+/// 1. `filename*` (RFC 5987 / RFC 8187 `charset'lang'percent-encoded`, unquoted)
+/// 2. `filename*0*` / `filename*0` continuations (RFC 2231)
+/// 3. `filename` (quoted-string unescaped or token)
+pub fn ContentDispositionView.extract_filename_full_into(
+    v: ContentDispositionView,
+    input: [u8],
+    mut out: [u8],
+) -> Option<u64> {
+    if v.params_start >= v.input_end {
+        return .None
+    }
+
+    let has_plain: bool = false
+    let plain_sp: ParamSpan = ParamSpan.empty()
+    let has_ext: bool = false
+    let ext_sp: ParamSpan = ParamSpan.empty()
+    let has_cont: bool = false
+
+    let it: ParamIter = v.params()
+    while it.next(input) is .Some(sp) {
+        let nlen: u64 = sp.name_end - sp.name_start
+        if nlen == 8u64 && !sp.extended {
+            if std.bytes.eq_ignore_ascii_case(input, sp.name_start, sp.name_end, "filename") {
+                has_plain = true
+                plain_sp = sp
+            }
+        } else if nlen == 9u64 && sp.extended {
+            if std.bytes.eq_ignore_ascii_case(input, sp.name_start, sp.name_end, "filename*") {
+                if !sp.quoted {
+                    has_ext = true
+                    ext_sp = sp
+                }
+            }
+        } else if nlen > 9u64 {
+            if std.bytes.eq_ignore_ascii_case(input, sp.name_start, sp.name_start + 9u64, "filename*") {
+                has_cont = true
+            }
+        }
+    }
+
+    if has_ext {
+        if decode_ext_value_into(input, ext_sp.value_start, ext_sp.value_end, mut out) is .Some(n) {
+            return .Some(n)
+        }
+    }
+
+    if has_cont {
+        if extract_filename_continuations_into(v, input, mut out) is .Some(n) {
+            return .Some(n)
+        }
+    }
+
+    if has_plain {
+        return decode_plain_span_at(input, plain_sp, mut out, 0u64)
+    }
+
+    .None
+}
+
+/// Extract the `name` parameter (commonly used in `form-data`) from an already-parsed
+/// [[ContentDispositionView]] into `out` with zero heap allocations.
+pub fn ContentDispositionView.extract_name_into(
+    v: ContentDispositionView,
+    input: [u8],
+    mut out: [u8],
+) -> Option<u64> {
+    if v.params_start >= v.input_end {
+        return .None
+    }
+    let has_plain: bool = false
+    let plain_sp: ParamSpan = ParamSpan.empty()
+    let has_ext: bool = false
+    let ext_sp: ParamSpan = ParamSpan.empty()
+
+    let it: ParamIter = v.params()
+    while it.next(input) is .Some(sp) {
+        let nlen: u64 = sp.name_end - sp.name_start
+        if nlen == 4u64 && !sp.extended {
+            if std.bytes.eq_ignore_ascii_case(input, sp.name_start, sp.name_end, "name") {
+                has_plain = true
+                plain_sp = sp
+            }
+        } else if nlen == 5u64 && sp.extended && !sp.quoted {
+            if std.bytes.eq_ignore_ascii_case(input, sp.name_start, sp.name_end, "name*") {
+                has_ext = true
+                ext_sp = sp
+            }
+        }
+    }
+
+    if has_ext {
+        if decode_ext_value_into(input, ext_sp.value_start, ext_sp.value_end, mut out) is .Some(n) {
+            return .Some(n)
+        }
+    }
+    if has_plain {
+        return decode_plain_span_at(input, plain_sp, mut out, 0u64)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Anti-Path-Traversal & Control-Character Sanitizer
+// ---------------------------------------------------------------------------
+
+/// Sanitize a raw filename byte slice into `out[0..]` with zero heap allocations:
+/// 1. Strips any directory prefix up to the last `/` or `\` (blocks Unix & Windows path traversal).
+/// 2. Removes all C0 control characters (`0x00..=0x1F`) and DEL (`0x7F`).
+/// 3. Trims leading and trailing ASCII spaces (`0x20`).
+/// 4. Rejects empty names, `"."`, and `".."` by returning `.None`.
+///
+/// Valid UTF-8 sequences are always preserved intact.
+pub fn sanitize_filename_into(raw: [u8], mut out: [u8]) -> Option<u64> {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return .None
+    }
+
+    // 1. Find last '/' (0x2F) or '\' (0x5C) scanning from the end
+    let base: u64 = 0u64
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        let b: u8 = raw[i]
+        if b == 0x2Fu8 || b == 0x5Cu8 {
+            base = i + 1u64
+            break
+        }
+    }
+    if base >= n {
+        return .None
+    }
+
+    // 2. Copy basename stripping C0 (0x00..=0x1F) and DEL (0x7F)
+    let cap: u64 = out.len()
+    let w: u64 = 0u64
+    let r: u64 = base
+    while r < n {
+        let b: u8 = raw[r]
+        if b >= 0x20u8 && b != 0x7Fu8 {
+            if w >= cap {
+                return .None
+            }
+            out[w] = b
+            w += 1u64
+        }
+        r += 1u64
+    }
+
+    // 3. Trim leading and trailing ASCII spaces (0x20)
+    let s: u64 = 0u64
+    while s < w && out[s] == 0x20u8 {
+        s += 1u64
+    }
+    let e: u64 = w
+    while e > s && out[e - 1u64] == 0x20u8 {
+        e -= 1u64
+    }
+    let final_len: u64 = e - s
+    if final_len == 0u64 {
+        return .None
+    }
+    if s > 0u64 {
+        let k: u64 = 0u64
+        while k < final_len {
+            out[k] = out[s + k]
+            k += 1u64
+        }
+    }
+
+    // 4. Reject "." and ".."
+    if final_len == 1u64 && out[0u64] == 0x2Eu8 {
+        return .None
+    }
+    if final_len == 2u64 && out[0u64] == 0x2Eu8 && out[1u64] == 0x2Eu8 {
+        return .None
+    }
+
+    .Some(final_len)
+}
+
+/// Sanitize `buf[0..len]` in-place with zero extra stack or heap allocation.
+pub fn sanitize_filename_in_place(mut buf: [u8], len: u64) -> Option<u64> {
+    if len == 0u64 || len > buf.len() {
+        return .None
+    }
+
+    let base: u64 = 0u64
+    let i: u64 = len
+    while i > 0u64 {
+        i -= 1u64
+        let b: u8 = buf[i]
+        if b == 0x2Fu8 || b == 0x5Cu8 {
+            base = i + 1u64
+            break
+        }
+    }
+    if base >= len {
+        return .None
+    }
+
+    let w: u64 = 0u64
+    let r: u64 = base
+    while r < len {
+        let b: u8 = buf[r]
+        if b >= 0x20u8 && b != 0x7Fu8 {
+            buf[w] = b
+            w += 1u64
+        }
+        r += 1u64
+    }
+
+    let s: u64 = 0u64
+    while s < w && buf[s] == 0x20u8 {
+        s += 1u64
+    }
+    let e: u64 = w
+    while e > s && buf[e - 1u64] == 0x20u8 {
+        e -= 1u64
+    }
+    let final_len: u64 = e - s
+    if final_len == 0u64 {
+        return .None
+    }
+    if s > 0u64 {
+        let k: u64 = 0u64
+        while k < final_len {
+            buf[k] = buf[s + k]
+            k += 1u64
+        }
+    }
+
+    if final_len == 1u64 && buf[0u64] == 0x2Eu8 {
+        return .None
+    }
+    if final_len == 2u64 && buf[0u64] == 0x2Eu8 && buf[1u64] == 0x2Eu8 {
+        return .None
+    }
+
+    .Some(final_len)
+}
+
+/// Extract and sanitize the filename from an already-parsed [[ContentDispositionView]]
+/// directly into `out` with zero heap allocations.
+pub fn ContentDispositionView.extract_filename_into(
+    v: ContentDispositionView,
+    input: [u8],
+    mut out: [u8],
+) -> Option<u64> {
+    let .Some(raw_len) = v.extract_filename_full_into(input, mut out) else {
+        return .None
+    }
+    sanitize_filename_in_place(mut out, raw_len)
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level Zero-Alloc Extraction Functions
+// ---------------------------------------------------------------------------
+
+/// Parse `input[start..end]` and extract the raw decoded `filename_full` into `out`
+/// with zero heap allocations (`@budget(max_heap_allocs: 0)`).
+pub fn extract_filename_full_range_into(
+    input: [u8],
+    start: u64,
+    end: u64,
+    mut out: [u8],
+) -> Option<u64> {
+    let v: ContentDispositionView = parse_bytes_range(input, start, end)
+    v.extract_filename_full_into(input, mut out)
+}
+
+/// Parse `input` and extract the raw decoded `filename_full` into `out` with
+/// zero heap allocations (`@budget(max_heap_allocs: 0)`).
+@inline(always)
+pub fn extract_filename_full_into(input: [u8], mut out: [u8]) -> Option<u64> {
+    extract_filename_full_range_into(input, 0u64, input.len(), mut out)
+}
+
+/// Parse `input[start..end]` and extract the sanitized `filename` (anti-path-traversal,
+/// no control characters) into `out` with zero heap allocations.
+pub fn extract_filename_range_into(
+    input: [u8],
+    start: u64,
+    end: u64,
+    mut out: [u8],
+) -> Option<u64> {
+    let v: ContentDispositionView = parse_bytes_range(input, start, end)
+    v.extract_filename_into(input, mut out)
+}
+
+/// Parse `input` and extract the sanitized `filename` (anti-path-traversal,
+/// no control characters) into `out` with zero heap allocations.
+@inline(always)
+pub fn extract_filename_into(input: [u8], mut out: [u8]) -> Option<u64> {
+    extract_filename_range_into(input, 0u64, input.len(), mut out)
+}
+
+/// Parse `input[start..end]` and extract the `name` parameter into `out` with
+/// zero heap allocations.
+pub fn extract_name_range_into(
+    input: [u8],
+    start: u64,
+    end: u64,
+    mut out: [u8],
+) -> Option<u64> {
+    let v: ContentDispositionView = parse_bytes_range(input, start, end)
+    v.extract_name_into(input, mut out)
+}
+
+/// Parse `input` and extract the `name` parameter into `out` with zero heap allocations.
+@inline(always)
+pub fn extract_name_into(input: [u8], mut out: [u8]) -> Option<u64> {
+    extract_name_range_into(input, 0u64, input.len(), mut out)
+}

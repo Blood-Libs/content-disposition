@@ -1,0 +1,373 @@
+/// Owned ergonomic API for `content_disposition` with semantic parity against
+/// `content_disposition 0.4.0` + RFC 6266 §4.3 `filename*` priority, RFC 8187 /
+/// RFC 2231 decoding, and anti-path-traversal filename sanitization.
+namespace content_disposition
+
+// ---------------------------------------------------------------------------
+// Internal Owned Helpers
+// ---------------------------------------------------------------------------
+
+priv fn to_ascii_lowercase_str(data: [u8], start: u64, end: u64) -> str {
+    let n: u64 = end - start
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = start
+    while i < end {
+        b.push_byte(ascii_lower(data[i]))
+        i += 1u64
+    }
+    b.into_str_lossy()
+}
+
+priv fn decode_plain_span_owned(input: [u8], sp: ParamSpan) -> str {
+    let n: u64 = sp.value_end - sp.value_start
+    if n == 0u64 {
+        return ""
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(n)
+    let written: u64 = decode_plain_span_at(input, sp, mut buf.slice_mut(0u64, n), 0u64) ?? 0u64
+    buf.truncate(written)
+    buf.into_str_lossy()
+}
+
+priv fn decode_ext_value_owned(input: [u8], start: u64, end: u64) -> Option<str> {
+    let raw_len: u64 = end - start
+    // Worst-case expansion is Windows-1252 / ISO-8859-1: 3 bytes per 1 byte
+    let cap: u64 = raw_len * 3u64 + 4u64
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+    let .Some(written) = decode_ext_value_into(input, start, end, mut buf.slice_mut(0u64, cap)) else {
+        return .None
+    }
+    buf.truncate(written)
+    .Some(buf.into_str_lossy())
+}
+
+/// Check if a lowercased parameter key is an RFC 2231 continuation key `<base>*<idx>[*]`.
+/// Returns `.Some((base_end, idx, is_ext))` where `base_end` is byte offset of first `*`.
+priv fn split_cont_key(key: str) -> Option<(u64, u64, bool)> {
+    let n: u64 = key.len()
+    let star: u64 = std.bytes.find_byte(key, 0u64, n, 0x2Au8)
+    if star == 0u64 || star + 1u64 >= n {
+        return .None
+    }
+    let is_ext: bool = key.byte(n - 1u64) == 0x2Au8
+    let d_end: u64 = if is_ext { n - 1u64 } else { n }
+    let d_start: u64 = star + 1u64
+    if d_end <= d_start {
+        return .None
+    }
+    if d_end - d_start > 1u64 && key.byte(d_start) == 0x30u8 {
+        return .None
+    }
+    let idx: u64 = 0u64
+    let i: u64 = d_start
+    while i < d_end {
+        let b: u8 = key.byte(i)
+        if b < 0x30u8 || b > 0x39u8 {
+            return .None
+        }
+        idx = idx * 10u64 + (b - 0x30u8).to_u64()
+        if idx > 1024u64 {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some((star, idx, is_ext))
+}
+
+priv struct RawParamEntry {
+    pub key: str,
+    pub span: ParamSpan,
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level Owned Parser & Sanitizer
+// ---------------------------------------------------------------------------
+
+/// Parse a `Content-Disposition` header string into an owned [[ParsedContentDisposition]].
+///
+/// Behavior:
+/// - Disposition type is matched ASCII case-insensitively (`inline`, `attachment`,
+///   `form-data`), with all other values lowercased into `DispositionType.Extension`.
+/// - Parameter names are ASCII-lowercased.
+/// - Quoted-string values are quote-aware (preserving `;` inside quotes) and unescape
+///   RFC 9110 `\"` and `\\` pairs.
+/// - RFC 5987 / RFC 8187 extended parameters (`key*=charset'lang'encoded`, unquoted)
+///   are decoded and override any plain `key` parameter per RFC 6266 §4.3; invalid or
+///   unsupported `key*` parameters are ignored so plain `key` remains as fallback.
+/// - RFC 2231 continuations (`key*0` / `key*0*`, `key*1` / `key*1*`, ...) are unwrapped
+///   and decoded into `key` when no valid `key*` already resolved `key`.
+pub fn parse_content_disposition(header: str) -> ParsedContentDisposition {
+    let view: ContentDispositionView = parse_bytes(header)
+    let disposition: DispositionType = match view.kind {
+        .Inline => .Inline,
+        .Attachment => .Attachment,
+        .FormData => .FormData,
+        .Extension => .Extension(to_ascii_lowercase_str(header, view.disp_start, view.disp_end)),
+    }
+
+    let params: std.OrderedMap<str, str> = std.OrderedMap.new()
+    if view.params_start >= view.input_end {
+        return ParsedContentDisposition { disposition, params }
+    }
+
+    // Collect raw parameter spans in a single pass
+    let entries: Vec<RawParamEntry> = []
+    let it: ParamIter = view.params()
+    while it.next(header) is .Some(sp) {
+        let key: str = to_ascii_lowercase_str(header, sp.name_start, sp.name_end)
+        let val: str = decode_plain_span_owned(header, sp)
+        params.insert(key.clone(), move val)
+        entries.push(RawParamEntry { key: move key, span: sp })
+    }
+
+    // Track which base parameter names were resolved via RFC 8187 `base*`
+    let resolved_ext: Set<str> = Set.new()
+
+    // Pass 1: Decode standalone RFC 5987 / RFC 8187 `base*` parameters (unquoted only)
+    let en: u64 = entries.len()
+    let i: u64 = 0u64
+    while i < en {
+        let e: RawParamEntry = entries[i].clone()
+        let klen: u64 = e.key.len()
+        if e.span.extended && !e.span.quoted && klen > 1u64 {
+            // Skip continuation segments (`base*0*`) — handled in Pass 2
+            if split_cont_key(e.key).is_none() {
+                if decode_ext_value_owned(header, e.span.value_start, e.span.value_end) is .Some(decoded) {
+                    let base: str = e.key[0u64..klen - 1u64].clone()
+                    let _ = params.remove(e.key)
+                    params.insert(base.clone(), move decoded)
+                    let _ = resolved_ext.insert(move base)
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    // Pass 2: Unwrap RFC 2231 continuations (`base*0` / `base*0*`, `base*1` / `base*1*`, ...)
+    let cont_bases: Vec<str> = []
+    let seen_bases: Set<str> = Set.new()
+    let j: u64 = 0u64
+    while j < en {
+        let e: RawParamEntry = entries[j].clone()
+        if split_cont_key(e.key) is .Some((star, idx, _)) {
+            if idx == 0u64 {
+                let base: str = e.key[0u64..star].clone()
+                if !resolved_ext.contains(base) && !seen_bases.contains(base) {
+                    let _ = seen_bases.insert(base.clone())
+                    cont_bases.push(move base)
+                }
+            }
+        }
+        j += 1u64
+    }
+
+    let cb_len: u64 = cont_bases.len()
+    let bi: u64 = 0u64
+    while bi < cb_len {
+        let base: str = cont_bases[bi].clone()
+        // Find segment 0 (prefer last occurrence if duplicated)
+        let has_s0: bool = false
+        let s0_span: ParamSpan = ParamSpan.empty()
+        let s0_key: str = ""
+        let k: u64 = 0u64
+        while k < en {
+            let e: RawParamEntry = entries[k].clone()
+            if split_cont_key(e.key) is .Some((star, idx, _)) {
+                if idx == 0u64 && star == base.len() && e.key[0u64..star] == base {
+                    has_s0 = true
+                    s0_span = e.span
+                    s0_key = e.key
+                }
+            }
+            k += 1u64
+        }
+
+        if has_s0 {
+            if s0_span.extended && !s0_span.quoted {
+                if parse_ext_header(header, s0_span.value_start, s0_span.value_end) is .Some((cs, val0_start)) {
+                    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                    let ok: bool = true
+                    let removed_keys: Vec<str> = []
+
+                    // Decode segment 0
+                    let cap0: u64 = (s0_span.value_end - val0_start) * 3u64 + 4u64
+                    let tmp0: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap0)
+                    if decode_percent_charset_at(header, val0_start, s0_span.value_end, cs, mut tmp0.slice_mut(0u64, cap0), 0u64) is .Some(w0) {
+                        out.push_bytes(tmp0.view_range(0u64, w0))
+                        removed_keys.push(s0_key.clone())
+                    } else {
+                        ok = false
+                    }
+
+                    // Decode subsequent segments 1, 2, ...
+                    let seg_idx: u64 = 1u64
+                    while ok {
+                        let found_seg: bool = false
+                        let seg_sp: ParamSpan = ParamSpan.empty()
+                        let seg_k: str = ""
+                        let m: u64 = 0u64
+                        while m < en {
+                            let e: RawParamEntry = entries[m].clone()
+                            if split_cont_key(e.key) is .Some((star, idx, _)) {
+                                if idx == seg_idx && star == base.len() && e.key[0u64..star] == base {
+                                    found_seg = true
+                                    seg_sp = e.span
+                                    seg_k = e.key
+                                }
+                            }
+                            m += 1u64
+                        }
+                        if !found_seg {
+                            break
+                        }
+                        if seg_sp.extended {
+                            if seg_sp.quoted {
+                                ok = false
+                                break
+                            }
+                            let capn: u64 = (seg_sp.value_end - seg_sp.value_start) * 3u64 + 4u64
+                            let tmpn: std.bytes.Bytes = std.bytes.Bytes.zeroed(capn)
+                            if decode_percent_charset_at(header, seg_sp.value_start, seg_sp.value_end, cs, mut tmpn.slice_mut(0u64, capn), 0u64) is .Some(wn) {
+                                out.push_bytes(tmpn.view_range(0u64, wn))
+                                removed_keys.push(seg_k.clone())
+                            } else {
+                                ok = false
+                                break
+                            }
+                        } else {
+                            let plain_part: str = decode_plain_span_owned(header, seg_sp)
+                            out.push_str(plain_part)
+                            removed_keys.push(seg_k.clone())
+                        }
+                        seg_idx += 1u64
+                    }
+
+                    if ok && (cs != .Utf8 || std.bytes.is_valid_utf8(out.view_of())) {
+                        let rlen: u64 = removed_keys.len()
+                        let ri: u64 = 0u64
+                        while ri < rlen {
+                            let _ = params.remove(removed_keys[ri])
+                            ri += 1u64
+                        }
+                        params.insert(base.clone(), out.into_str_lossy())
+                    }
+                }
+            } else if !s0_span.extended {
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                let removed_keys: Vec<str> = []
+                let seg_idx: u64 = 0u64
+                while true {
+                    let found_seg: bool = false
+                    let seg_sp: ParamSpan = ParamSpan.empty()
+                    let seg_k: str = ""
+                    let m: u64 = 0u64
+                    while m < en {
+                        let e: RawParamEntry = entries[m].clone()
+                        if split_cont_key(e.key) is .Some((star, idx, is_ext)) {
+                            if !is_ext && idx == seg_idx && star == base.len() && e.key[0u64..star] == base {
+                                found_seg = true
+                                seg_sp = e.span
+                                seg_k = e.key
+                            }
+                        }
+                        m += 1u64
+                    }
+                    if !found_seg {
+                        break
+                    }
+                    out.push_str(decode_plain_span_owned(header, seg_sp))
+                    removed_keys.push(seg_k.clone())
+                    seg_idx += 1u64
+                }
+                let rlen: u64 = removed_keys.len()
+                let ri: u64 = 0u64
+                while ri < rlen {
+                    let _ = params.remove(removed_keys[ri])
+                    ri += 1u64
+                }
+                params.insert(base.clone(), out.into_str_lossy())
+            }
+        }
+        bi += 1u64
+    }
+
+    ParsedContentDisposition { disposition, params }
+}
+
+/// Sanitize a filename string against path traversal (`/` and `\`), control
+/// characters (`0x00..=0x1F`, `0x7F`), leading/trailing spaces, and `.`/`..`.
+pub fn sanitize_filename(name: str) -> Option<str> {
+    if name.len() == 0u64 {
+        return .None
+    }
+    let cap: u64 = name.len()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+    let .Some(written) = sanitize_filename_into(name, mut buf.slice_mut(0u64, cap)) else {
+        return .None
+    }
+    buf.truncate(written)
+    .Some(buf.into_str_lossy())
+}
+
+// ---------------------------------------------------------------------------
+// Methods on `ParsedContentDisposition`
+// ---------------------------------------------------------------------------
+
+/// Return the parsed [[DispositionType]].
+pub fn ParsedContentDisposition.disposition_type(d: ParsedContentDisposition) -> DispositionType {
+    d.disposition.clone()
+}
+
+/// Return the zero-allocation [[DispositionKind]].
+pub fn ParsedContentDisposition.disposition_kind(d: ParsedContentDisposition) -> DispositionKind {
+    d.disposition.kind()
+}
+
+/// Return the `name` parameter if present (commonly used in `form-data`).
+pub fn ParsedContentDisposition.name(d: ParsedContentDisposition) -> Option<str> {
+    d.params.get_cloned("name")
+}
+
+/// Return the full decoded filename (`filename*` prioritized over `filename`), unsanitized.
+pub fn ParsedContentDisposition.filename_full(d: ParsedContentDisposition) -> Option<str> {
+    d.params.get_cloned("filename")
+}
+
+/// Return the sanitized filename (directory traversal `/` and `\` stripped,
+/// control characters removed, `.`/`..`/empty rejected).
+pub fn ParsedContentDisposition.filename(d: ParsedContentDisposition) -> Option<str> {
+    let .Some(full) = d.params.get_cloned("filename") else {
+        return .None
+    }
+    sanitize_filename(full)
+}
+
+/// Split `filename_full()` into `(stem, extension)` at the last `.`, matching
+/// `content_disposition 0.4.0::ParsedContentDisposition::filename()`.
+pub fn ParsedContentDisposition.filename_split(d: ParsedContentDisposition) -> Option<FilenameSplit> {
+    let .Some(full) = d.params.get_cloned("filename") else {
+        return .None
+    }
+    if std.bytes.rfind_byte(full, 0x2Eu8) is .Some(dot) {
+        .Some(FilenameSplit {
+            stem: full[0u64..dot].clone(),
+            extension: .Some(full[dot + 1u64..full.len()].clone()),
+        })
+    } else {
+        .Some(FilenameSplit {
+            stem: "",
+            extension: .Some(move full),
+        })
+    }
+}
+
+/// Look up any parameter value by ASCII case-insensitive name.
+pub fn ParsedContentDisposition.param(d: ParsedContentDisposition, key: str) -> Option<str> {
+    let lower: str = to_ascii_lowercase_str(key, 0u64, key.len())
+    d.params.get_cloned(lower)
+}
+
+/// Return the number of parameters in this header.
+pub fn ParsedContentDisposition.param_count(d: ParsedContentDisposition) -> u64 {
+    d.params.len()
+}
