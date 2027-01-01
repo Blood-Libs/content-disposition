@@ -1,0 +1,26 @@
+# content-disposition (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep HTTP Content-Disposition parser, RFC 6266/5987/8187/2231 decoder, path-traversal filename sanitizer & formatter: @budget(max_heap_allocs: 0) & content_disposition 0.4.0 parity
+
+- Version: v0.1.0
+- Package name: content_disposition
+- Install: `blood pkg add github:Blood-Libs/content-disposition@v0.1.0 --name content_disposition`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Web, HTTP & Email
+- Repository: https://github.com/Blood-Libs/content-disposition
+- Docs: https://blood-libs.github.io/content-disposition/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.404 ms vs Rust 1.296 ms (3.21x Rust/Blood)
+- WASM32: Blood 0.511 ms vs Rust 2.362 ms
+- Native ELF: Blood 166.8 KiB vs Rust 552.2 KiB (-70%)
+- Peak RSS: Blood 1868 KiB vs Rust 2460 KiB (-24%)
+
+## Modules (5 source files, 3635 LOC, 28 pub fn)
+- `format.blood` (270 LOC, 7 pub fn, 0 pub types)
+- `owned.blood` (373 LOC, 2 pub fn, 0 pub types)
+- `parse.blood` (900 LOC, 12 pub fn, 0 pub types)
+- `tables.blood` (388 LOC, 7 pub fn, 7 pub types)
+- `types.blood` (302 LOC, 0 pub fn, 8 pub types)
