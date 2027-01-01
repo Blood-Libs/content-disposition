@@ -24,3 +24,6 @@
 - `parse.blood` (900 LOC, 12 pub fn, 0 pub types)
 - `tables.blood` (388 LOC, 7 pub fn, 7 pub types)
 - `types.blood` (302 LOC, 0 pub fn, 8 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
